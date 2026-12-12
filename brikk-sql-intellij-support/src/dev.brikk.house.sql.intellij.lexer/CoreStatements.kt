@@ -1,6 +1,7 @@
 package dev.brikk.house.sql.intellij.lexer
 
 import com.intellij.openapi.progress.ProgressManager
+import com.intellij.util.text.ImmutableCharSequence
 import dev.brikk.house.sql.parser.SqlScriptSnapshot
 import dev.brikk.house.sql.parser.SqlStatementRange
 
@@ -11,7 +12,21 @@ import dev.brikk.house.sql.parser.SqlStatementRange
  * cannot change; core starts every statement afresh, so ranges read from a statement start are
  * those of the whole text. Safe for concurrent use.
  */
-internal class CoreStatements(private val text: CharSequence, private val end: Int, private val dialect: String, val origin: Int = 0) {
+internal class CoreStatements private constructor(
+    private val text: CharSequence,
+    private val end: Int,
+    private val dialect: String,
+    val origin: Int,
+    private val baseOffset: Int,
+) {
+    constructor(text: CharSequence, end: Int, dialect: String, origin: Int = 0) : this(
+        text = snapshot(text, origin, end),
+        end = end,
+        dialect = dialect,
+        origin = origin,
+        baseOffset = if (isImmutable(text)) 0 else origin,
+    )
+
     private val ranges = ArrayList<SqlStatementRange>()
     private var readTo = origin
 
@@ -29,7 +44,7 @@ internal class CoreStatements(private val text: CharSequence, private val end: I
         while (true) {
             val to = if (end - readTo <= window) end else readTo + window
             val from = readTo
-            val slice = text.subSequence(from, to).toString()
+            val slice = text.subSequence(from - baseOffset, to - baseOffset).toString()
             // A window short of the end proves only what the text after it cannot change.
             val complete = if (to == end) SqlScriptSnapshot.parse(slice, dialect, ProgressManager::checkCanceled).statements
             else SqlScriptSnapshot.parsePrefix(slice, dialect, ProgressManager::checkCanceled)
@@ -44,31 +59,52 @@ internal class CoreStatements(private val text: CharSequence, private val end: I
         }
     }
 
-    private fun matches(text: CharSequence, end: Int, dialect: String): Boolean =
-        dialect == this.dialect && end == this.end && origin == 0 &&
-            (text === this.text || text.length == this.text.length && text.contentEquals(this.text))
+    private fun matchesIdentity(candidate: CharSequence, end: Int, dialect: String): Boolean =
+        dialect == this.dialect && end == this.end && origin == 0 && candidate === this.text
+
+    private fun matchesContent(candidate: CharSequence, end: Int, dialect: String): Boolean =
+        dialect == this.dialect && end == this.end && origin == 0 && contentMatchesPrefix(candidate, this.text, end)
 
     companion object {
-        private val recent = ArrayDeque<CoreStatements>()
+        private val lock = Any()
+
+        @Volatile
+        private var recent: List<CoreStatements> = emptyList()
 
         /**
          * The ranges of `[0, end)` of [text], shared by the lexer and parser passes over the same
          * text (by content), so a parse reads core once.
          */
-        @Synchronized
         fun of(text: CharSequence, end: Int, dialect: String): CoreStatements {
-            val found = recent.firstOrNull { it.matches(text, end, dialect) }
-            if (found != null) {
-                recent.remove(found)
-                recent.addFirst(found)
-                return found
-            }
-            return CoreStatements(text, end, dialect).also {
-                recent.addFirst(it)
-                while (recent.size > SHARED) recent.removeLast()
+            val candidates = recent
+            // Compare and snapshot outside the global lock: both can scan the whole script.
+            val found = candidates.firstOrNull { it.matchesIdentity(text, end, dialect) }
+                ?: candidates.firstOrNull { it.matchesContent(text, end, dialect) }
+            if (found != null && candidates.first() === found) return found
+            val candidate = found ?: CoreStatements(text, end, dialect)
+            synchronized(lock) {
+                val current = recent
+                val result = current.firstOrNull { it.matchesIdentity(text, end, dialect) } ?: candidate
+                recent = (listOf(result) + current.filter { it !== result }).take(SHARED)
+                return result
             }
         }
     }
+}
+
+private fun isImmutable(text: CharSequence): Boolean =
+    text is String || text is ImmutableCharSequence
+
+private fun snapshot(text: CharSequence, origin: Int, end: Int): CharSequence = when {
+    isImmutable(text) -> text
+    origin >= end -> ""
+    else -> text.subSequence(origin, end).toString()
+}
+
+private fun contentMatchesPrefix(a: CharSequence, b: CharSequence, length: Int): Boolean {
+    if (a.length < length || b.length < length) return false
+    if (length > 0 && a[length - 1] != b[length - 1]) return false
+    return a.regionMatches(0, b, 0, length)
 }
 
 private const val WINDOW = 4096

@@ -58,9 +58,8 @@ public abstract class MaskingSqlLexer(
     private var fresh = true
     private var restartable = true
 
-    /** The fresh points of [startsBuffer] seen so far, in offset order. */
+    /** The fresh points of the current pass seen so far, in offset order. */
     private val starts = ArrayList<FreshPoint>()
-    private var startsBuffer: CharSequence? = null
 
     /**
      * Applies the dialect's rules to the base token that [upper] spells in upper case. Returns
@@ -84,10 +83,7 @@ public abstract class MaskingSqlLexer(
     protected open fun onCloseParen(depth: Int) {}
 
     final override fun start(buffer: CharSequence, startOffset: Int, endOffset: Int, initialState: Int) {
-        if (buffer !== startsBuffer) {
-            startsBuffer = buffer
-            starts.clear()
-        }
+        starts.clear()
         resetContext()
         onStart(buffer, startOffset, endOffset)
         super.start(buffer, startOffset, endOffset, initialState and BASE_STATE)
@@ -103,19 +99,25 @@ public abstract class MaskingSqlLexer(
         val offset = position.offset
         val index = starts.binarySearch { it.offset.compareTo(offset) }.let { if (it >= 0) it else -it - 2 }
         val from = starts.getOrNull(index) ?: return super.restore(position)
-        start(bufferSequence, from.offset, bufferEnd, from.state)
+        starts.subList(index + 1, starts.size).clear()
+        resetContext()
+        super.start(bufferSequence, from.offset, bufferEnd, from.state and BASE_STATE)
         while (tokenType != null && tokenStart < offset) advance()
     }
 
     final override fun lookAhead(baseLexer: Lexer) {
         restartable = fresh
+        val type = baseLexer.tokenType
+        if (type == null) {
+            advanceLexer(baseLexer)
+            return
+        }
         if (fresh && starts.lastOrNull().let { it == null || it.offset < baseLexer.tokenStart }) {
             starts.add(FreshPoint(baseLexer.tokenStart, baseLexer.state))
         }
-        val type = baseLexer.tokenType
         val text = baseLexer.tokenText
         when {
-            type == null || type == TokenType.WHITE_SPACE || type in SqlTokens.COMMENT_TOKENS || text.isBlank() -> advanceLexer(baseLexer)
+            type == TokenType.WHITE_SPACE || type in SqlTokens.COMMENT_TOKENS || text.isBlank() -> advanceLexer(baseLexer)
             text == ";" -> {
                 advanceLexer(baseLexer)
                 resetContext()
@@ -176,27 +178,33 @@ public abstract class MaskingSqlLexer(
     /** The offset of the first non-whitespace character at or after [from]. */
     protected fun offsetAfterWhitespace(base: Lexer, from: Int): Int {
         val buffer = base.bufferSequence
+        val end = base.bufferEnd
         var offset = from
-        while (offset < buffer.length && buffer[offset].isWhitespace()) offset++
+        while (offset < end && buffer[offset].isWhitespace()) offset++
         return offset
     }
 
     /** Whether [expected] starts after the whitespace that follows the current token. */
     protected fun nextIs(base: Lexer, expected: String): Boolean {
         val offset = offsetAfterWhitespace(base, base.tokenEnd)
-        return base.bufferSequence.startsWith(expected, offset)
+        return offset + expected.length <= base.bufferEnd &&
+            base.bufferSequence.regionMatches(offset, expected, 0, expected.length)
     }
 
     /** Whether a digit follows the current token and its whitespace. */
-    protected fun nextIsDigit(base: Lexer): Boolean =
-        base.bufferSequence.getOrNull(offsetAfterWhitespace(base, base.tokenEnd))?.isDigit() == true
+    protected fun nextIsDigit(base: Lexer): Boolean {
+        val offset = offsetAfterWhitespace(base, base.tokenEnd)
+        return offset < base.bufferEnd && base.bufferSequence[offset].isDigit()
+    }
 
     /** Whether [words] follow the current token as whole words, in order, ignoring case and whitespace. */
     protected fun wordsFollow(base: Lexer, vararg words: String): Boolean {
+        val buffer = base.bufferSequence
+        val end = base.bufferEnd
         var offset = base.tokenEnd
         for (word in words) {
             offset = offsetAfterWhitespace(base, offset)
-            if (!isWordAt(base.bufferSequence, offset, word)) return false
+            if (!isWordAt(buffer, end, offset, word)) return false
             offset += word.length
         }
         return true
@@ -205,8 +213,10 @@ public abstract class MaskingSqlLexer(
     /** The word (letters, digits, `_`) at [offset], possibly empty. */
     protected fun bufferWord(base: Lexer, offset: Int): String {
         val buffer = base.bufferSequence
+        val limit = base.bufferEnd
+        if (offset >= limit) return ""
         var end = offset
-        while (end < buffer.length && buffer[end].isWordPart()) end++
+        while (end < limit && buffer[end].isWordPart()) end++
         return buffer.subSequence(offset, end).toString()
     }
 
@@ -218,6 +228,7 @@ public abstract class MaskingSqlLexer(
 
     /** Advances from the current token through the [close] that balances it; one token if it is no [open]. */
     protected fun consumeBalanced(base: Lexer, open: String = "(", close: String = ")") {
+        if (base.tokenType == null) return
         var depth = 0
         do {
             when (base.tokenText) {
@@ -318,7 +329,7 @@ public abstract class MaskingSqlLexer(
                 "END" -> {
                     base.advance()
                     skipWhitespaceTokens(base)
-                    val kind = base.tokenText.uppercase().takeIf { it in BLOCK_KINDS && it in blocks }
+                    val kind = base.tokenType?.let { base.tokenText.uppercase() }?.takeIf { it in BLOCK_KINDS && it in blocks }
                     if (kind == null) {
                         blocks.removeLast()
                         continue
@@ -335,12 +346,13 @@ public abstract class MaskingSqlLexer(
     /** Whether the `IF` at the current token opens a statement (condition, then THEN) rather than a call. */
     private fun ifIsStatement(base: Lexer): Boolean {
         val buffer = base.bufferSequence
+        val end = base.bufferEnd
         var offset = offsetAfterWhitespace(base, base.tokenEnd)
-        if (offset >= buffer.length) return false
+        if (offset >= end) return false
         if (buffer[offset] != '(') return true
         var depth = 0
         var quoted = false
-        while (offset < buffer.length) {
+        while (offset < end) {
             val c = buffer[offset++]
             when {
                 quoted -> if (c == '\'') quoted = false
@@ -349,7 +361,7 @@ public abstract class MaskingSqlLexer(
                 c == ')' -> if (--depth == 0) break
             }
         }
-        return isWordAt(buffer, offsetAfterWhitespace(base, offset), "THEN")
+        return depth == 0 && isWordAt(buffer, end, offsetAfterWhitespace(base, offset), "THEN")
     }
 
     private fun castRule(base: Lexer, upper: String): Boolean {
@@ -395,23 +407,36 @@ public abstract class MaskingSqlLexer(
 
     /**
      * Counts characters, because the base lexer may join brackets into one token such as `>>`.
-     * Stops before a `;`, and before a `)` that cannot belong to the group.
+     * Ignores strings, comments and delimited identifiers, and stops before a `;` or a `)` that
+     * cannot belong to the group.
      */
     private fun consumeBalancedIfNext(base: Lexer, open: Char, close: Char) {
+        if (base.tokenType == null) return
         val at = offsetAfterWhitespace(base, base.tokenStart)
-        if (base.bufferSequence.getOrNull(at) != open) return
+        if (at >= base.bufferEnd || base.bufferSequence[at] != open) return
         var depth = 0
         // Parentheses inside angle brackets (`ARRAY<VARCHAR(120)>`) nest; an unmatched one ends the scan.
         var parentheses = 0
-        while (base.tokenType != null) {
+        while (true) {
+            val type = base.tokenType ?: break
+            if (type in SqlTokens.COMMENT_TOKENS ||
+                type in SqlTokens.STRING_TOKENS ||
+                type == SqlTokens.SQL_IDENT_DELIMITED ||
+                type == SqlTokens.SQL_UNCLOSED_TOKEN
+            ) {
+                base.advance()
+                continue
+            }
             val text = base.tokenText
             if (text == ";" || text == ")" && open != '(' && parentheses == 0) break
-            for (c in text) {
-                when {
-                    c == open -> depth++
-                    c == close -> depth--
-                    open != '(' && c == '(' -> parentheses++
-                    open != '(' && c == ')' -> parentheses--
+            if (text.all { it == open || it == close } || (open != '(' && (text == "(" || text == ")"))) {
+                for (c in text) {
+                    when {
+                        c == open -> depth++
+                        c == close -> depth--
+                        open != '(' && c == '(' -> parentheses++
+                        open != '(' && c == ')' -> parentheses--
+                    }
                 }
             }
             val end = base.tokenEnd
@@ -465,7 +490,9 @@ private fun Char.isWordPart(): Boolean = isLetterOrDigit() || this == '_'
 public val KEPT_BIND_COLON: IElementType = IElementType("KEPT_BIND_COLON", SqlLanguage.INSTANCE)
 
 
-private fun isWordAt(buffer: CharSequence, offset: Int, word: String): Boolean =
-    offset + word.length <= buffer.length &&
+private fun isWordAt(buffer: CharSequence, end: Int, offset: Int, word: String): Boolean {
+    val wordEnd = offset + word.length
+    return wordEnd <= end &&
         buffer.regionMatches(offset, word, 0, word.length, ignoreCase = true) &&
-        buffer.getOrNull(offset + word.length)?.isWordPart() != true
+        (wordEnd == end || !buffer[wordEnd].isWordPart())
+}

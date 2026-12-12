@@ -131,6 +131,29 @@ class StatementBoundedSqlLexerTest : CHouseFixtureTestCase() {
         assertEquals(full.dropWhile { it.start < position.offset }, resumed)
     }
 
+    fun testMutableCharSequenceEditedInPlaceDoesNotReuseStaleStatementRanges() {
+        val sb = StringBuilder("SELECT 1; SELECT 2;")
+        val first = bounded().lexAll(sb)
+        assertEquals(listOf(8, 18), first.semicolons(sb.toString()))
+
+        val originalLength = sb.length
+        sb.replace(0, sb.length, "SELECT 'a;SELECT 2'")
+        assertEquals(originalLength, sb.length)
+        val second = bounded().lexAll(sb)
+        assertEmpty(second.semicolons(sb.toString()))
+
+        val rawSb = StringBuilder("INSERT INTO t FORMAT TSV a;\nb;\n;\nSELECT 2;")
+        val rawLength = rawSb.length
+        val rawTokens = bounded().lexAll(rawSb)
+        assertEquals("a;\nb;", rawSb.toString().of(rawTokens.raw().single()))
+
+        rawSb.replace(0, rawSb.length, "SELECT 1; SELECT 2; SELECT 3; SELECT 4444;")
+        assertEquals(rawLength, rawSb.length)
+        val replacedTokens = bounded().lexAll(rawSb)
+        assertEmpty(replacedTokens.raw())
+        assertEquals(4, replacedTokens.semicolons(rawSb.toString()).size)
+    }
+
     /** Edits that turn text into data and back leave the editor's tokens as a fresh highlighter's. */
     fun testIncrementalHighlightingMatchesAFreshPass() {
         configureCHouse("INSERT INTO events FORMAT JSONEachRow\n{\"id\":1};\nSELECT 2;\nSELECT 3 FROM t;")

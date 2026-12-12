@@ -12,7 +12,7 @@ public class DatafusionFamilyLexer(private val profile: DatafusionIdeProfile) : 
             dollarString(base) -> return true
             NUMBERED_PARAMETER.matches(base.tokenText) -> emitAs(base, SqlTokens.SQL_EXTERNAL_PARAM)
             profile == DatafusionIdeProfile.DATAFUSION && upper == "^" -> emitAs(base, SqlTokens.PG_OP_BITWISE_XOR)
-            lastMeaningful in setOf("(", ",") && upper.firstOrNull()?.isLetter() == true && followedByNamedArrow(base) ->
+            lastMeaningful in NAMED_ARG_PREDECESSORS && upper.firstOrNull()?.isLetter() == true && followedByNamedArrow(base) ->
                 emitAs(base, SqlTokens.SQL_IDENT)
             upper == "QUALIFY" -> emitAs(base, SqlTokens.SQL_KEYWORD_TOKEN)
             else -> return false
@@ -24,8 +24,8 @@ public class DatafusionFamilyLexer(private val profile: DatafusionIdeProfile) : 
     private fun dollarString(base: Lexer): Boolean {
         val delimiter = base.tokenText
         if (!DOLLAR_TAG.matches(delimiter)) return false
-        val close = base.bufferSequence.indexOf(delimiter, base.tokenEnd)
-        if (close < 0 || close + delimiter.length > base.bufferEnd) return false
+        val close = indexOfInRange(base.bufferSequence, delimiter, base.tokenEnd, base.bufferEnd)
+        if (close < 0) return false
         val end = close + delimiter.length
         while (base.tokenType != null && base.tokenStart < end) base.advance()
         span(base, SqlTokens.SQL_STRING_TOKEN, "LITERAL")
@@ -38,7 +38,7 @@ public class DatafusionFamilyLexer(private val profile: DatafusionIdeProfile) : 
         return try {
             base.advance()
             while (base.tokenType != null && (base.tokenText.isBlank() || base.tokenType in SqlTokens.COMMENT_TOKENS)) base.advance()
-            base.tokenText == "=>"
+            base.tokenType != null && base.tokenText == "=>"
         } finally {
             base.restore(position)
         }
@@ -47,5 +47,14 @@ public class DatafusionFamilyLexer(private val profile: DatafusionIdeProfile) : 
     private companion object {
         val DOLLAR_TAG = Regex("\\$(?:[A-Za-z_][A-Za-z_0-9]*)?\\$")
         val NUMBERED_PARAMETER = Regex("\\$[1-9][0-9]*")
+        val NAMED_ARG_PREDECESSORS = setOf("(", ",")
+
+        fun indexOfInRange(buffer: CharSequence, target: String, from: Int, end: Int): Int {
+            val lastStart = end - target.length
+            for (i in from..lastStart) {
+                if (buffer.regionMatches(i, target, 0, target.length)) return i
+            }
+            return -1
+        }
     }
 }
