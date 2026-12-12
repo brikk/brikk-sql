@@ -18,6 +18,7 @@ import dev.brikk.house.sql.ast.Subquery
 import dev.brikk.house.sql.ast.Where
 import dev.brikk.house.sql.ast.desugarPipes
 import dev.brikk.house.sql.dialects.Dialects
+import dev.brikk.house.sql.dialects.sourceDialectName
 import dev.brikk.house.sql.generator.SourceMap
 import dev.brikk.house.sql.generator.UnsupportedError
 import dev.brikk.house.sql.parser.SyntacticRange
@@ -101,7 +102,9 @@ fun SqlFragment.toSourcePreservingExecutable(
         }
     }
     val lowered = desugarPipes(original, sourceDialect, copy = true)
-    val generator = targetDialect.generator(sourceDialect = sourceDialect.name)
+    val generator = targetDialect.generator(
+        sourceDialect = sourceDialect.sourceDialectName(dialect, targetDialect),
+    )
     generator.forExecution = true
     generator.checkLoweredPipeStages(original)
     generator.sourcePreservingSql = { node ->

@@ -46,6 +46,7 @@ import dev.brikk.house.sql.ast.namedSelects
 import dev.brikk.house.sql.ast.intoExpr
 import dev.brikk.house.sql.dialects.Dialect
 import dev.brikk.house.sql.dialects.Dialects
+import dev.brikk.house.sql.dialects.sourceDialectName
 import dev.brikk.house.sql.generator.UnsupportedError
 import dev.brikk.house.sql.optimizer.LineageColumnNotFoundError
 import dev.brikk.house.sql.optimizer.MappingSchema
@@ -157,6 +158,9 @@ class SqlFragment(val sql: String, val dialect: String = "") {
      * continues). A non-empty [TranspileResult.unsupportedMessages] means the output
      * is best-effort and should be reviewed / gate-skipped.
      *
+     * Passes the canonicalized source dialect and surfaces `unsupportedMessages`, unlike
+     * `ast.sql(target)` (no source provenance) and `transpile(...)` (drops warnings).
+     *
      * [desugarPipes]: when true, every pipe in the AST, including subqueries and CTEs,
      * is desugared to standard syntax (ast/PipeDesugar.kt, on a copy) before generating.
      * Real engines don't speak `|>` — when targeting one with a pipe-syntax fragment,
@@ -182,8 +186,11 @@ class SqlFragment(val sql: String, val dialect: String = "") {
             if (forExecution) throw dev.brikk.house.sql.generator.UnsupportedError(storageIssue)
             return TranspileResult(sql.trim(), listOf(storageIssue), rootKind, isRawPassthroughStatement = true)
         }
-        val generator = Dialects.forName(target)
-            .generator(pretty = pretty, sourceDialect = dialect.ifBlank { null })
+        val targetDialect = Dialects.forName(target)
+        val generator = targetDialect.generator(
+            pretty = pretty,
+            sourceDialect = dialectObj.sourceDialectName(dialect, targetDialect),
+        )
         generator.forExecution = forExecution
         generator.duckdbNativeSemantics = true
         if (dialectObj.parametersDefaultToSessionVariables) generator.duckdbSessionDefaults = duckdbSessionDefaultCandidates(sql).isNotEmpty()
@@ -545,7 +552,7 @@ class SqlFragment(val sql: String, val dialect: String = "") {
         val typeAnnotator = TypeAnnotator(
             schema = schema,
             expressionMetadata = dialectObj.expressionMetadata +
-                if (dialect.equals("duckdb", ignoreCase = true)) DUCKDB_SHAPE_LAYER_TYPING else SHAPE_LAYER_TYPING,
+                if (dialectObj.name == Dialects.DUCKDB.name) DUCKDB_SHAPE_LAYER_TYPING else SHAPE_LAYER_TYPING,
         )
         val annotated = typeAnnotator.annotate(qualified)
         // brikk-native: nullability lives in a sidecar (keyed by node identity), NOT in
@@ -616,6 +623,9 @@ class SqlFragment(val sql: String, val dialect: String = "") {
      * engines without star/star-except support. Qualification keeps identifiers
      * unquoted for readability.
      *
+     * Enforces execution guards (throwing [UnsupportedError]) but returns only SQL text;
+     * use [toExecutable] or [transpileTo] to inspect `unsupportedMessages`.
+     *
      * For executable projection expansion, [inputs] must describe complete column
      * layouts. A trait/minimum shape is useful analysis evidence, not proof that
      * unlisted fields do not exist; this API does not encode the caller's closedness.
@@ -645,10 +655,12 @@ class SqlFragment(val sql: String, val dialect: String = "") {
                 }
             }
         }
-        // Source-aware: pass this fragment's dialect so same-dialect desugaring (the common
-        // toStandardSql case, target defaults to `dialect`) stays faithful and never rewrites
-        // native functions (e.g. ClickHouse lower stays LOWER, not lowerUTF8).
-        val generator = targetDialect.generator(sourceDialect = dialect.ifBlank { null })
+        // Source-aware: pass this fragment's canonical dialect so same-dialect desugaring (the
+        // common toStandardSql case, target defaults to `dialect`) stays faithful and never
+        // rewrites native functions (e.g. ClickHouse lower stays LOWER, not lowerUTF8).
+        val generator = targetDialect.generator(
+            sourceDialect = dialectObj.sourceDialectName(dialect, targetDialect),
+        )
         generator.forExecution = true
         generator.checkLoweredPipeStages(ast)
         return generator.generate(tree)

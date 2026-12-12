@@ -64,6 +64,40 @@ transpiling.
 Function catalogs provide engine-specific names, overloads, keywords and types.
 Semantic diagnostics flag translations whose behavior differs between engines.
 
+### Transpilation and AST rendering
+
+Use **`SqlFragment.transpileTo`** or **`SqlFragment.toExecutable`** when translation fidelity
+matters, rather than the string-only `transpile` / `Expression.sql` helpers:
+
+- **`SqlFragment(sql, dialect = read).transpileTo(target)`** returns `TranspileResult` with `sql`,
+  `unsupportedMessages` (warnings for unsupported-but-emitted constructs such as DuckDB arrays
+  targeted at MySQL), passthrough flags, and an optional source map. **`toExecutable(target)`**
+  (and **`toSourcePreservingExecutable(target)`** for same-dialect lowering) also desugars pipes
+  and throws `UnsupportedError` on guarded unexecutable translations; callers should still check
+  `TranspileResult.unsupportedMessages` on returned results.
+- **`transpile(sql, read, write)` / `transpileAll`** are best-effort previews that return only SQL
+  strings and discard `unsupportedMessages`.
+- **`parseOne(sql, read).sql(write)` / `Dialect.generate(ast)`** perform AST rendering with
+  `sourceDialect = null` (an `Expression` does not store parsed-source provenance), so
+  source-dependent rewrites such as DuckDB `lower`/`week` → ClickHouse `lowerUTF8`/`toISOWeek`
+  do not fire. Pass `sourceDialect = read` to `Dialect.generate(...)` or translate via
+  `SqlFragment`. Known dialect aliases (`postgresql`, `sparksql`, `arrow-datafusion`), case, and
+  whitespace are canonicalized.
+
+```kotlin
+import dev.brikk.house.sql.dialects.Dialects
+import dev.brikk.house.sql.dialects.sql
+import dev.brikk.house.sql.parser.parseOne
+import dev.brikk.house.sql.shape.SqlFragment
+
+val preview = SqlFragment("SELECT [1, 2, 3]", dialect = "duckdb").transpileTo("mysql")
+// preview.unsupportedMessages == ["Arrays are not supported by MySQL"]
+
+val ast = parseOne("SELECT lower(x) FROM t", dialect = "duckdb")
+ast.sql("clickhouse")                                                  // SELECT lower(x) FROM t
+Dialects.forName("clickhouse").generate(ast, sourceDialect = "duckdb") // SELECT lowerUTF8(x) FROM t
+```
+
 ### DuckDB 2.0 support
 
 DuckDB support targets **2.0.0 LTS**, with JDBC **2.0.0.0**. It covers UPDATE/MERGE,

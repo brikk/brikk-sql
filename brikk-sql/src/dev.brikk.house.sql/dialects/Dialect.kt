@@ -360,7 +360,7 @@ open class Dialect {
 
     // sqlglot: Dialect.generator
     // sourceDialect: the dialect the AST was parsed from (source-aware generation). null =
-    // unknown/native (faithful). See Generator.isCrossDialectFrom.
+    // unknown/native (faithful). Generator canonicalizes known spellings and preserves custom labels.
     open fun generator(pretty: Boolean = false, sourceDialect: String? = null): Generator =
         Generator(pretty = pretty, tokenizerConfig = tokenizerConfig, sourceDialect = sourceDialect)
 
@@ -377,7 +377,15 @@ open class Dialect {
     fun parseOne(sql: String): Expression =
         parse(sql).firstOrNull() ?: throw ParseError("No expression was parsed from '$sql'")
 
-    // sqlglot: Dialect.generate
+    /**
+     * sqlglot: Dialect.generate. Renders [expression] as SQL in this dialect.
+     *
+     * AST nodes do not carry parsed-source provenance: `sourceDialect = null` treats the tree as
+     * native/source-unknown and skips source-dependent cross-dialect rewrites. Pass [sourceDialect]
+     * to enable them (known aliases/case/whitespace are canonicalized; custom labels pass through).
+     * Discards `Generator.unsupportedMessages`; use [dev.brikk.house.sql.shape.SqlFragment.transpileTo]
+     * or [dev.brikk.house.sql.shape.SqlFragment.toExecutable] to inspect warnings.
+     */
     fun generate(
         expression: Expression,
         pretty: Boolean = false,
@@ -542,6 +550,17 @@ object Dialects {
     fun forName(name: String): Dialect =
         forNameOrNull(name) ?: throw UnknownDialectException(name)
 
+    /**
+     * Canonicalizes known dialect spellings/aliases (e.g. `"postgresql"` -> `"postgres"`,
+     * `"sparksql"` -> `"spark"`, `"arrow-datafusion"` -> `"datafusion"`, `" SQLGLOT "` ->
+     * `"sqlglot"`). Leaves `null`, empty/blank strings, and unregistered custom labels untouched.
+     */
+    internal fun canonicalizeSourceDialect(name: String?): String? {
+        if (name.isNullOrBlank()) return name
+        val resolved = forNameOrNull(name) ?: return name
+        return resolved.name.ifEmpty { "sqlglot" }
+    }
+
     /** Every accepted spelling (canonical names first, then aliases), for messages and docs. */
     val NAMES: List<String> = listOf(
         "sqlglot", "mysql", "doris", "starrocks", "presto", "trino", "duckdb", "postgres",
@@ -551,23 +570,35 @@ object Dialects {
     )
 }
 
+/** Canonical `sourceDialect` for an already-resolved source/target pair (no extra `forName`). */
+internal fun Dialect.sourceDialectName(raw: String, target: Dialect): String? = when {
+    raw.isBlank() -> null
+    name.isNotEmpty() -> name
+    target.name.isEmpty() -> null
+    else -> "sqlglot"
+}
+
 /**
- * sqlglot: sqlglot.transpile. Parses and generates every non-empty statement in [sql].
+ * sqlglot: sqlglot.transpile. Best-effort preview returning emitted SQL for each statement in [sql].
+ *
+ * Passes canonicalized [read] as `sourceDialect` (`""` leaves source unknown/faithful), but
+ * discards `Generator.unsupportedMessages`. Use [dev.brikk.house.sql.shape.SqlFragment.transpileTo]
+ * or [dev.brikk.house.sql.shape.SqlFragment.toExecutable] to inspect warnings.
  */
 fun transpileAll(sql: String, read: String = "", write: String = "", pretty: Boolean = false): List<String> {
     val source = Dialects.forName(read)
     val target = Dialects.forName(write)
+    val sourceDialect = source.sourceDialectName(read, target)
     return source.parse(sql).filterNotNull().filterNot { it is dev.brikk.house.sql.ast.Semicolon }.map { expression ->
-        target.generate(
-            expression,
-            pretty = pretty,
-            // Tell the target which dialect produced the AST so cross-dialect rewrites fire.
-            sourceDialect = read.ifBlank { null },
-        )
+        target.generate(expression, pretty = pretty, sourceDialect = sourceDialect)
     }
 }
 
-/** Single-statement convenience. Use [transpileAll] for SQL scripts. */
+/**
+ * Single-statement best-effort preview delegating to [transpileAll]; discards
+ * `Generator.unsupportedMessages`. Use [dev.brikk.house.sql.shape.SqlFragment.transpileTo] or
+ * [dev.brikk.house.sql.shape.SqlFragment.toExecutable] to inspect warnings.
+ */
 fun transpile(sql: String, read: String = "", write: String = "", pretty: Boolean = false): String {
     val statements = transpileAll(sql, read, write, pretty)
     require(statements.size == 1) {
@@ -576,6 +607,14 @@ fun transpile(sql: String, read: String = "", write: String = "", pretty: Boolea
     return statements.single()
 }
 
-/** sqlglot: Expression.sql(dialect=...) convenience. */
+/**
+ * sqlglot: `Expression.sql(dialect=...)` AST rendering convenience (`sourceDialect = null`).
+ *
+ * Because AST nodes do not carry parsed-source provenance, this skips source-dependent
+ * cross-dialect rewrites and discards `Generator.unsupportedMessages`. For cross-dialect
+ * translation, use [dev.brikk.house.sql.shape.SqlFragment.transpileTo],
+ * [dev.brikk.house.sql.shape.SqlFragment.toExecutable], [transpile], or
+ * `Dialects.forName(write).generate(ast, sourceDialect = read)`.
+ */
 fun Expression.sql(dialect: String = "", pretty: Boolean = false): String =
     Dialects.forName(dialect).generate(this, pretty = pretty)

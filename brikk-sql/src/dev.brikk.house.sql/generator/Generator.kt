@@ -62,17 +62,19 @@ open class Generator(
     val comments: Boolean = true,
     val tokenizerConfig: TokenizerConfig = TokenizerConfig.BASE,
     overrides: Map<KClass<out Expression>, GenMethod> = emptyMap(),
-    // Source-aware generation (SPIKE-source-aware-generator-transforms): the dialect the AST
-    // was parsed FROM, when known. Lets a semantic-changing TRANSFORMS entry fire only on
-    // genuine cross-dialect transpilation and stay faithful on same-dialect generation
-    // (`toStandardSql`/pipe desugaring, or transpile read==write). null = unknown; treated
-    // as faithful/native (preserves the behavior of direct Expression.sql(...) call sites).
-    // Set by transpile(read,write) and SqlFragment paths. See [isCrossDialectFrom].
-    val sourceDialect: String? = null,
+    sourceDialect: String? = null,
 ) {
     // ------------------------------------------------------------------
     // 1. Options / state
     // ------------------------------------------------------------------
+
+    // Source-aware generation (SPIKE-source-aware-generator-transforms): the canonicalized dialect
+    // the AST was parsed FROM, when known. Lets a semantic-changing TRANSFORMS entry fire only on
+    // genuine cross-dialect transpilation and stay faithful on same-dialect generation
+    // (`toStandardSql`/pipe desugaring, or transpile read==write). null = unknown; treated
+    // as faithful/native (preserves the behavior of direct Expression.sql(...) call sites).
+    // Known spellings/aliases are canonicalized; custom labels pass through. See [isCrossDialectFrom].
+    val sourceDialect: String? = dev.brikk.house.sql.dialects.Dialects.canonicalizeSourceDialect(sourceDialect)
 
     var identify: kotlin.Any = identify
         protected set
