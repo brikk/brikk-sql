@@ -162,9 +162,9 @@ private fun buildPipeCte(
     // sqlglot: exp.select(*expressions, copy=False).from_(new_cte, copy=False). A string
     // cte name parses to a Table; a TableAlias instance is used verbatim (From(this=alias)).
     val fromThis: Expression = if (aliasCte != null) {
-        aliasCte
+        aliasCte.copy()
     } else {
-        Table(args("this" to (newCte.thisArg as Expression)))
+        Table(args("this" to (newCte.thisArg as Expression).copy()))
     }
     val newSelect = Select(
         args(
@@ -189,15 +189,19 @@ private fun buildPipeCte(
 private fun applyPipeStage(input: Expression, stage: Expression, counter: PipeCteCounter): Expression {
     var query = input
     val star = query.expressionsArg.singleOrNull() as? Star
+    var hasNestedQuery = false
     val stageColumns = when (stage) {
-        is PipeWhere -> walkInScope(stage.thisArg as Where).filterIsInstance<Column>().toList()
-        is PipeOrderBy -> walkInScope(stage.thisArg as Expression).filterIsInstance<Column>().toList()
+        is PipeWhere, is PipeOrderBy -> walkInScope(stage.thisArg as Expression).filter {
+            if (it is Query || it is CTE) hasNestedQuery = true
+            it is Column
+        }.toList()
         else -> stage.expressionsArg.filterIsInstance<Expression>()
     }
     val directProjection = (star != null && star.args.values.all {
         it == null || it == false || (it is List<*> && it.isEmpty())
     }) || (
-        query.expressionsArg.all { it is Column && !it.isStar } &&
+        !hasNestedQuery &&
+            query.expressionsArg.all { it is Column && !it.isStar } &&
             // A qualified name reads an old namespace, which a projection's output no longer has.
             stageColumns.all { it is Column && it.table.isEmpty() && it in query.expressionsArg }
         )
@@ -330,10 +334,13 @@ private fun applyPipeStage(input: Expression, stage: Expression, counter: PipeCt
         is PipeSet -> {
             val replaceList = stage.expressionsArg.map { assignment ->
                 assignment as EQ
+                val target = assignment.thisArg as Expression
+                val alias = ((target as? Column)?.thisArg as? Identifier ?: target as? Identifier)?.copy()
+                    ?: toIdentifier(target.name)
                 Alias(
                     args(
                         "this" to assignment.expressionArg,
-                        "alias" to toIdentifier((assignment.thisArg as Expression).name),
+                        "alias" to alias,
                     )
                 ) as Expression
             }
@@ -625,9 +632,10 @@ private fun Expression.isPlainStar(): kotlin.Boolean {
  * brikk extension: whether [stage], which rewrites [query]'s projection or FROM clause in place,
  * must instead read [query]'s finished rows: after a projection that is not a plain `*` (a
  * SELECT-first head, a SET or DROP star), or after clauses that would otherwise apply later
- * (an aggregate or window over a LIMIT, a JOIN after DISTINCT or WHERE, a PIVOT after WHERE).
- * A WHERE merged below a JOIN would filter the joined rows: an outer join's null-extended rows
- * are lost, and the condition's unqualified names may meet the joined relation's.
+ * (an aggregate or window over a LIMIT, a JOIN after DISTINCT, WHERE or ORDER BY, a PIVOT after
+ * WHERE). A WHERE or ORDER BY merged below a JOIN would apply to the joined rows: an outer join's
+ * null-extended rows are lost, ordering leaks past the join, and unqualified names may meet the
+ * joined relation's.
  */
 private fun needsWholeRows(query: Expression, stage: Expression): kotlin.Boolean {
     val shaped = listOf("limit", "offset", "distinct", "group", "having", "qualify").any { query.args[it] != null }
@@ -638,7 +646,7 @@ private fun needsWholeRows(query: Expression, stage: Expression): kotlin.Boolean
         is PipeWindow -> !query.isPlainStar() || shaped
         // The input ordering must not become an ORDER BY on the aggregate's output columns.
         is PipeAggregate -> !query.isPlainStar() || shaped || query.args["order"] != null
-        is PipeJoin -> !query.isPlainStar() || shaped || query.args["where"] != null
+        is PipeJoin -> !query.isPlainStar() || shaped || query.args["where"] != null || query.args["order"] != null
         is PipePivot, is PipeUnpivot -> !query.isPlainStar() || shaped || query.args["where"] != null ||
             !(query.args["joins"] as? List<*>).isNullOrEmpty() || !(query.args["laterals"] as? List<*>).isNullOrEmpty()
         else -> false
@@ -765,9 +773,8 @@ private fun applyAggregateGroupOrderBy(
         if (element is Ordered) {
             val inner = element.thisArg as Expression
             this_ = inner
-            if (inner is Alias) {
-                element.set("this", inner.args["alias"])
-            }
+            val orderTarget = if (inner is Alias) inner.args["alias"] else inner
+            element.set("this", if (orderTarget is Expression) orderTarget.copy() else orderTarget)
             orders.add(element)
         } else {
             this_ = element
@@ -782,7 +789,7 @@ private fun applyAggregateGroupOrderBy(
         query.set("expressions", newExprs)
 
         // sqlglot: .group_by(*[projection.args.get("alias", projection) ...], copy=False)
-        val groupExprs = aggregatesOrGroups.map { (it.args["alias"] ?: it) as Expression }
+        val groupExprs = aggregatesOrGroups.mapTo(mutableListOf()) { ((it.args["alias"] ?: it) as Expression).copy() }
         query.set("group", Group(args("expressions" to groupExprs)))
     } else {
         query.set("expressions", aggregatesOrGroups)

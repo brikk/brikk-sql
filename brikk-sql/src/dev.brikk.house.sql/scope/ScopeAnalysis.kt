@@ -57,7 +57,7 @@ internal fun Expression.scopeIdentifierParts(): List<Identifier>? {
     return parts
 }
 
-internal class ParsedRegion(val tokens: List<Token>, val statements: List<Expression>)
+internal class ParsedRegion(val text: String, val tokens: List<Token>, val statements: List<Expression>)
 
 /** An edit replacing `[start, end)` of a text by [length] characters. */
 internal class Splice(val start: Int, val end: Int, val length: Int)
@@ -81,7 +81,7 @@ internal fun parseRegion(text: String, dialect: Dialect, checkCanceled: () -> Un
         return null
     }
     checkCanceled()
-    return ParsedRegion(lexed.tokens, statements.filterNotNull().filterNot { it is Semicolon })
+    return ParsedRegion(text, lexed.tokens, statements.filterNotNull().filterNot { it is Semicolon })
 }
 
 /** Lowers [statement]'s pipes the way execution does, leniently, recording what moved where. */
@@ -159,7 +159,7 @@ internal class ScopeAnalysis(
         var output: RelationFact? = null
         for (statement in parsed.statements) {
             val (lowered, origins) = try {
-                lowerPipes(statement, dialect, names, text, range.first, checkCanceled)
+                lowerPipes(statement, dialect, names, parsed.text, range.first, checkCanceled)
             } catch (_: UnsupportedError) {
                 continue
             }
@@ -243,7 +243,7 @@ internal class CaretCompletion(
         val names = SourceNames(range.first, parsed.tokens)
         for (statement in parsed.statements) {
             val (lowered, origins) = try {
-                lowerPipes(statement, dialect, names, edit.marked, range.first, checkCanceled)
+                lowerPipes(statement, dialect, names, parsed.text, range.first, checkCanceled)
             } catch (_: UnsupportedError) {
                 continue
             }
