@@ -9,7 +9,6 @@ import kotlin.Boolean
 /** Arrow names are analysis data, not SQL cast syntax. Retain width, units, zones and container identity. */
 internal object DatafusionTypes {
     const val NATIVE = BrikkMetaKeys.DATAFUSION_ARROW_TYPE
-    private val ARROW_FIELD = Regex("^\"((?:[^\"]|\\\\.)*)\":\\s*(.*)$")
     private val JSON_TOKEN = Regex("\"(?:[^\"\\\\]|\\\\.)*\"|[{}\\[\\],:]")
     private val primitive = mapOf(
         "Null" to DType.NULL, "Boolean" to DType.BOOLEAN,
@@ -77,9 +76,23 @@ internal object DatafusionTypes {
 
     private val UNITS = setOf("s", "ms", "us", "µs", "ns", "Second", "Millisecond", "Microsecond", "Nanosecond")
     private fun field(text: String, depth: Int): ColumnDef? {
-        val match = ARROW_FIELD.matchEntire(text) ?: return null
-        val name = try { Json.parseToJsonElement("\"${match.groupValues[1]}\"").jsonPrimitive.content } catch (_: Exception) { return null }
-        val raw = match.groupValues[2]
+        if (!text.startsWith('"')) return null
+        var i = 1
+        // Skip each escape once; a repeated regex alternation can exhaust the JVM stack.
+        while (i < text.length) {
+            when (text[i]) {
+                '"' -> break
+                '\\' -> i += 2
+                '\n', '\r' -> return null
+                else -> i++
+            }
+        }
+        if (text.getOrNull(i + 1) != ':') return null
+        val name = try { Json.parseToJsonElement(text.substring(0, i + 1)).jsonPrimitive.content } catch (_: Exception) { return null }
+        var restStart = i + 2
+        while (restStart < text.length && text[restStart].isWhitespace()) restStart++
+        val raw = text.substring(restStart)
+        if (raw.any { it == '\n' || it == '\r' }) return null
         val type = parse(raw.removePrefix("non-null "), depth + 1) ?: return null
         type.set("nullable", !raw.startsWith("non-null "))
         return ColumnDef(args("this" to Identifier(args("this" to name, "quoted" to true)), "kind" to type))

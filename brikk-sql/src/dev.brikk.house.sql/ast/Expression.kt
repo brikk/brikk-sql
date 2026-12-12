@@ -49,6 +49,10 @@ internal val DEFAULT_ARG_TYPES: Map<String, kotlin.Boolean> = argTypesOf("this" 
  * sqlglot's dynamic-args model: children live in [args], and [argTypes] describes the legal
  * arg keys (key -> required?).
  *
+ * Equality and hashing are structural. Do not mutate a node or its descendants while
+ * it is a hash-map key or hash-set member. To track individual nodes across edits,
+ * wrap them in [dev.brikk.house.sql.optimizer.IdentityKey] or use [java.util.IdentityHashMap].
+ *
  * Python->Kotlin naming for the arg getters (Kotlin keywords force a rename):
  *  - `Expression.this`        -> [thisArg]
  *  - `Expression.expression`  -> [expressionArg]
@@ -299,7 +303,13 @@ abstract class Expression(initArgs: Args = emptyMap()) {
     }
 
     // sqlglot: Expression.depth
-    val depth: Int get() = parent?.let { it.depth + 1 } ?: 0
+    val depth: Int
+        get() {
+            var d = 0
+            var p = parent
+            while (p != null) { d++; p = p.parent }
+            return d
+        }
 
     // sqlglot: Expression.iter_expressions
     fun iterExpressions(reverse: kotlin.Boolean = false): Sequence<Expression> = sequence {
@@ -511,10 +521,96 @@ abstract class Expression(initArgs: Args = emptyMap()) {
     final override fun equals(other: kotlin.Any?): kotlin.Boolean {
         if (this === other) return true
         if (other !is Expression || other::class != this::class) return false
-        return canonicalArgs() == other.canonicalArgs()
+        var left: Expression = this
+        var right: Expression = other
+        var stack: ArrayDeque<Expression>? = null
+        while (true) {
+            val leftArgs = left.canonicalArgs()
+            val rightArgs = right.canonicalArgs()
+            if (leftArgs.size != rightArgs.size) return false
+            var nextLeft: Expression? = null
+            var nextRight: Expression? = null
+            for ((k, lv) in leftArgs) {
+                if (!rightArgs.containsKey(k)) return false
+                val rv = rightArgs[k]
+                if (lv === rv) continue
+                when {
+                    lv is Expression -> {
+                        if (rv !is Expression || lv::class != rv::class) return false
+                        if (nextLeft != null) {
+                            val s = stack ?: ArrayDeque<Expression>().also { stack = it }
+                            s.addLast(nextLeft); s.addLast(nextRight!!)
+                        }
+                        nextLeft = lv; nextRight = rv
+                    }
+                    lv is List<*> -> {
+                        if (rv !is List<*> || lv.size != rv.size) return false
+                        val s = stack ?: ArrayDeque<Expression>().also { stack = it }
+                        if (!compareCanonicalLists(lv, rv, s)) return false
+                    }
+                    rv is Expression || rv is List<*> || lv != rv -> return false
+                }
+            }
+            if (nextLeft != null) { left = nextLeft; right = nextRight!! }
+            else {
+                val s = stack
+                if (s == null || s.isEmpty()) return true
+                right = s.removeLast(); left = s.removeLast()
+            }
+        }
     }
 
-    final override fun hashCode(): Int = key.hashCode() * 31 + canonicalArgs().hashCode()
+    final override fun hashCode(): Int {
+        val rootIter = canonicalArgs().entries.iterator()
+        var rootHash = 0
+        var stack: ArrayDeque<HashFrame>? = null
+        while (rootIter.hasNext()) {
+            val (k, v) = rootIter.next()
+            val child = hashFrameOrNull(v)
+            if (child != null) {
+                stack = ArrayDeque<HashFrame>().apply {
+                    addLast(ExprHashFrame(key.hashCode(), rootIter, rootHash, k.hashCode()))
+                    addLast(child)
+                }
+                break
+            }
+            rootHash += k.hashCode() xor (v?.hashCode() ?: 0)
+        }
+        if (stack == null) return key.hashCode() * 31 + rootHash
+
+        while (true) {
+            val completedHash = when (val frame = stack.last()) {
+                is ExprHashFrame -> {
+                    var descended = false
+                    while (frame.iter.hasNext()) {
+                        val (k, v) = frame.iter.next()
+                        val child = hashFrameOrNull(v)
+                        if (child != null) { frame.pendingKeyHash = k.hashCode(); stack.addLast(child); descended = true; break }
+                        frame.argsHash += k.hashCode() xor (v?.hashCode() ?: 0)
+                    }
+                    if (descended) continue
+                    frame.keyHash * 31 + frame.argsHash
+                }
+                is ListHashFrame -> {
+                    var descended = false
+                    while (frame.index < frame.list.size) {
+                        val v = frame.list[frame.index++]
+                        val child = hashFrameOrNull(v)
+                        if (child != null) { stack.addLast(child); descended = true; break }
+                        frame.listHash = 31 * frame.listHash + (v?.hashCode() ?: 0)
+                    }
+                    if (descended) continue
+                    frame.listHash
+                }
+            }
+            stack.removeLast()
+            if (stack.isEmpty()) return completedHash
+            when (val parent = stack.last()) {
+                is ExprHashFrame -> parent.argsHash += parent.pendingKeyHash xor completedHash
+                is ListHashFrame -> parent.listHash = 31 * parent.listHash + completedHash
+            }
+        }
+    }
 
     internal fun canonicalArgs(): Map<String, kotlin.Any?> {
         val out = HashMap<String, kotlin.Any?>(args.size)
@@ -556,33 +652,37 @@ abstract class Expression(initArgs: Args = emptyMap()) {
     /** Marker for null/false items inside list args ("present but valueless" in the hash). */
     private object AbsentValue
 
-    override fun toString(): String = buildString { toS(this@Expression, this) }
-
-    private fun toS(node: kotlin.Any?, sb: StringBuilder) {
-        // Recursive debug formatting bypasses a child's virtual toString. Never unwrap credentials here.
-        if (node is ClickhouseCredential) { sb.append("ClickhouseCredential([REDACTED])"); return }
-        when (node) {
-            is Expression -> {
-                sb.append(node::class.simpleName).append('(')
-                var first = true
-                for ((k, v) in node.args) {
-                    if (v == null || (v is List<*> && v.isEmpty())) continue
-                    if (!first) sb.append(", ")
-                    first = false
-                    sb.append(k).append('=')
-                    toS(v, sb)
+    override fun toString(): String = buildString {
+        // Iterative debug formatting bypasses a child's virtual toString. Never unwrap credentials here.
+        if (this@Expression is ClickhouseCredential) { append("ClickhouseCredential([REDACTED])"); return@buildString }
+        if (args.isEmpty()) { append(this@Expression::class.simpleName).append("()"); return@buildString }
+        val stack = ArrayDeque<FormatFrame>()
+        append(this@Expression::class.simpleName).append('(')
+        stack.addLast(ExprFormatFrame(args.entries.iterator()))
+        while (stack.isNotEmpty()) {
+            when (val frame = stack.last()) {
+                is ExprFormatFrame -> {
+                    var descended = false
+                    while (frame.iter.hasNext()) {
+                        val (k, v) = frame.iter.next()
+                        if (v == null || (v is List<*> && v.isEmpty())) continue
+                        if (!frame.first) append(", ")
+                        frame.first = false
+                        append(k).append('=')
+                        if (appendFormatNode(v, this, stack)) { descended = true; break }
+                    }
+                    if (!descended) { append(')'); stack.removeLast() }
                 }
-                sb.append(')')
-            }
-            is List<*> -> {
-                sb.append('[')
-                for ((i, v) in node.withIndex()) {
-                    if (i > 0) sb.append(", ")
-                    toS(v, sb)
+                is ListFormatFrame -> {
+                    var descended = false
+                    while (frame.index < frame.list.size) {
+                        val i = frame.index++
+                        if (i > 0) append(", ")
+                        if (appendFormatNode(frame.list[i], this, stack)) { descended = true; break }
+                    }
+                    if (!descended) { append(']'); stack.removeLast() }
                 }
-                sb.append(']')
             }
-            else -> sb.append(node)
         }
     }
 }
@@ -658,5 +758,52 @@ internal class AuthoredSyntax(val text: String, val shape: Expression) {
             }
         left is List<*> && right is List<*> -> left.size == right.size && left.indices.all { exactlyEqual(left[it], right[it]) }
         else -> left == right
+    }
+}
+
+private fun compareCanonicalLists(lv: List<*>, rv: List<*>, stack: ArrayDeque<Expression>): kotlin.Boolean {
+    for (i in 0 until lv.size) {
+        val a = lv[i]; val b = rv[i]
+        if (a === b) continue
+        when {
+            a is Expression -> {
+                if (b !is Expression || a::class != b::class) return false
+                stack.addLast(a); stack.addLast(b)
+            }
+            a is List<*> -> if (b !is List<*> || a.size != b.size || !compareCanonicalLists(a, b, stack)) return false
+            b is Expression || b is List<*> || a != b -> return false
+        }
+    }
+    return true
+}
+
+private sealed class HashFrame
+private class ExprHashFrame(val keyHash: Int, val iter: Iterator<Map.Entry<String, kotlin.Any?>>, var argsHash: Int = 0, var pendingKeyHash: Int = 0) : HashFrame()
+private class ListHashFrame(val list: List<*>, var index: Int = 0, var listHash: Int = 1) : HashFrame()
+
+private fun hashFrameOrNull(v: kotlin.Any?): HashFrame? = when (v) {
+    is Expression -> ExprHashFrame(v.key.hashCode(), v.canonicalArgs().entries.iterator())
+    is List<*> -> ListHashFrame(v)
+    else -> null
+}
+
+private sealed class FormatFrame
+private class ExprFormatFrame(val iter: Iterator<Map.Entry<String, kotlin.Any?>>, var first: kotlin.Boolean = true) : FormatFrame()
+private class ListFormatFrame(val list: List<*>, var index: Int = 0) : FormatFrame()
+
+private fun appendFormatNode(node: kotlin.Any?, sb: StringBuilder, stack: ArrayDeque<FormatFrame>): kotlin.Boolean {
+    if (node is ClickhouseCredential) { sb.append("ClickhouseCredential([REDACTED])"); return false }
+    return when (node) {
+        is Expression -> {
+            sb.append(node::class.simpleName).append('(')
+            if (node.args.isEmpty()) { sb.append(')'); false }
+            else { stack.addLast(ExprFormatFrame(node.args.entries.iterator())); true }
+        }
+        is List<*> -> {
+            sb.append('[')
+            if (node.isEmpty()) { sb.append(']'); false }
+            else { stack.addLast(ListFormatFrame(node)); true }
+        }
+        else -> { sb.append(node); false }
     }
 }
