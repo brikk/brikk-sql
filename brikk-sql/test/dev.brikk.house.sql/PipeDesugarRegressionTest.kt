@@ -28,6 +28,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertNotSame
 import kotlin.test.assertNull
 import kotlin.test.assertSame
@@ -275,6 +276,74 @@ class PipeDesugarRegressionTest {
         assertEquals(
             "SELECT * FROM t JOIN u ON t.a = u.a",
             desugarPipes(parseOne("FROM t |> JOIN u ON t.a = u.a")).sql(),
+        )
+    }
+
+    @Test
+    fun pipePivotAfterOrderByMaterializesInputOrdering() {
+        val pivoted = desugarPipes(
+            parseOne("FROM t |> ORDER BY k |> PIVOT (SUM(v) FOR k IN ('x', 'y'))"),
+        )
+        assertValidAstTree(pivoted, "ORDER BY |> PIVOT")
+        assertEquals(
+            "WITH __tmp1 AS (SELECT * FROM t ORDER BY k), " +
+                "__tmp2 AS (SELECT * FROM __tmp1 AS t PIVOT(SUM(v) FOR k IN ('x', 'y'))) " +
+                "SELECT * FROM __tmp2",
+            pivoted.sql(),
+        )
+        val ctes = assertIs<With>(pivoted.args["with_"]).expressionsArg.map { assertIs<CTE>(it) }
+        assertEquals(2, ctes.size)
+        assertNotNull(assertIs<Select>(ctes[0].thisArg).args["order"])
+        assertNull(assertIs<Select>(ctes[1].thisArg).args["order"])
+        assertNull(assertIs<Select>(pivoted).args["order"])
+        // Ordering by column `k` consumed by PIVOT stays inside __tmp1 and remains valid.
+        assertEquals(
+            emptyList(),
+            RelationScope.analyze(
+                "FROM u |> ORDER BY k |> PIVOT (SUM(v) FOR k IN ('x', 'y'))",
+                "duckdb",
+                facts,
+            ).diagnostics,
+        )
+
+        // Without prior ORDER BY, PIVOT still attaches directly to the input.
+        assertEquals(
+            "WITH __tmp1 AS (SELECT * FROM t PIVOT(SUM(v) FOR k IN ('x', 'y'))) SELECT * FROM __tmp1",
+            desugarPipes(parseOne("FROM t |> PIVOT (SUM(v) FOR k IN ('x', 'y'))")).sql(),
+        )
+    }
+
+    @Test
+    fun pipeUnpivotAfterOrderByMaterializesInputOrdering() {
+        val unpivoted = desugarPipes(
+            parseOne("FROM t |> ORDER BY a |> UNPIVOT (v FOR k IN (a, secret))"),
+        )
+        assertValidAstTree(unpivoted, "ORDER BY |> UNPIVOT")
+        assertEquals(
+            "WITH __tmp1 AS (SELECT * FROM t ORDER BY a), " +
+                "__tmp2 AS (SELECT * FROM __tmp1 AS t UNPIVOT(v FOR k IN (a, secret))) " +
+                "SELECT * FROM __tmp2",
+            unpivoted.sql(),
+        )
+        val ctes = assertIs<With>(unpivoted.args["with_"]).expressionsArg.map { assertIs<CTE>(it) }
+        assertEquals(2, ctes.size)
+        assertNotNull(assertIs<Select>(ctes[0].thisArg).args["order"])
+        assertNull(assertIs<Select>(ctes[1].thisArg).args["order"])
+        assertNull(assertIs<Select>(unpivoted).args["order"])
+        // Ordering by column `a` consumed by UNPIVOT stays inside __tmp1 and remains valid.
+        assertEquals(
+            emptyList(),
+            RelationScope.analyze(
+                "FROM t |> ORDER BY a |> UNPIVOT (v FOR k IN (a, secret))",
+                "duckdb",
+                facts,
+            ).diagnostics,
+        )
+
+        // Without prior ORDER BY, UNPIVOT still attaches directly to the input.
+        assertEquals(
+            "WITH __tmp1 AS (SELECT * FROM t UNPIVOT(v FOR k IN (a, secret))) SELECT * FROM __tmp1",
+            desugarPipes(parseOne("FROM t |> UNPIVOT (v FOR k IN (a, secret))")).sql(),
         )
     }
 }

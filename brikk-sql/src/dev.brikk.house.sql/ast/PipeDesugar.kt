@@ -632,10 +632,10 @@ private fun Expression.isPlainStar(): kotlin.Boolean {
  * brikk extension: whether [stage], which rewrites [query]'s projection or FROM clause in place,
  * must instead read [query]'s finished rows: after a projection that is not a plain `*` (a
  * SELECT-first head, a SET or DROP star), or after clauses that would otherwise apply later
- * (an aggregate or window over a LIMIT, a JOIN after DISTINCT, WHERE or ORDER BY, a PIVOT after
- * WHERE). A WHERE or ORDER BY merged below a JOIN would apply to the joined rows: an outer join's
+ * (an aggregate or window over a LIMIT, a JOIN or PIVOT after DISTINCT, WHERE or ORDER BY).
+ * A WHERE or ORDER BY merged below a JOIN would apply to the joined rows: an outer join's
  * null-extended rows are lost, ordering leaks past the join, and unqualified names may meet the
- * joined relation's.
+ * joined relation's. PIVOT and UNPIVOT can also consume the columns an input ORDER BY references.
  */
 private fun needsWholeRows(query: Expression, stage: Expression): kotlin.Boolean {
     val shaped = listOf("limit", "offset", "distinct", "group", "having", "qualify").any { query.args[it] != null }
@@ -648,7 +648,8 @@ private fun needsWholeRows(query: Expression, stage: Expression): kotlin.Boolean
         is PipeAggregate -> !query.isPlainStar() || shaped || query.args["order"] != null
         is PipeJoin -> !query.isPlainStar() || shaped || query.args["where"] != null || query.args["order"] != null
         is PipePivot, is PipeUnpivot -> !query.isPlainStar() || shaped || query.args["where"] != null ||
-            !(query.args["joins"] as? List<*>).isNullOrEmpty() || !(query.args["laterals"] as? List<*>).isNullOrEmpty()
+            query.args["order"] != null || !(query.args["joins"] as? List<*>).isNullOrEmpty() ||
+            !(query.args["laterals"] as? List<*>).isNullOrEmpty()
         else -> false
     }
 }
