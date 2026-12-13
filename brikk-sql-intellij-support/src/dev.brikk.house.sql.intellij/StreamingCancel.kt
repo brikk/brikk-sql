@@ -13,7 +13,9 @@ import com.intellij.database.datagrid.DataRequest
 import com.intellij.database.datagrid.DataProducer
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.diagnostic.ControlFlowException
 import com.intellij.openapi.diagnostic.logger
+import com.intellij.openapi.util.CheckedDisposable
 import com.intellij.openapi.util.Disposer
 import dev.brikk.house.sql.intellij.catalog.DialectDataSourceResolver
 import java.lang.reflect.Field
@@ -88,17 +90,17 @@ public abstract class StreamingCancelConfiguration(dataSources: DialectDataSourc
 }
 
 /** [session]'s request [context], streaming on [engine] over its own [connection], as captured when Cancel was pressed. */
-private class StreamingRequest(
+private class StreamingRequest private constructor(
     private val session: DatabaseSession,
     private val engine: JdbcEngine,
     private val context: DataRequest.Context,
     private val connection: DatabaseConnection,
     private val deadline: Duration,
+    private val watch: CheckedDisposable,
 ) {
     @Volatile private var ended = false
     private val done = CountDownLatch(1)
     @Volatile private var sent: Pair<DataRequest, CountDownLatch>? = null
-    private val watch = Disposer.newDisposable("streaming cancel")
 
     init {
         // The engine runs its requests one after another and reports a finished request on its own thread before
@@ -140,28 +142,31 @@ private class StreamingRequest(
                 }
             })
             cancelling = running
-            if (uninterruptibly { finishes(running) }) {
-                if (isCurrent()) awaitHandled(CancelRunningStatementsAction.createCancelRequest(session) as DataRequest, "stock cancel")
-            } else {
+            if (finishes(running)) {
+                if (!retired() && isCurrent()) awaitHandled(CancelRunningStatementsAction.createCancelRequest(session) as DataRequest, "stock cancel")
+            } else if (!retired()) {
                 LOG.warn("Cancelling the statements of a streaming request took over $deadline; disconnecting its console")
                 awaitHandled(DataRequest.Disconnect(session), "disconnect")
             }
         } finally {
             // Whatever ended this, the engine goes on only once the connection cancel has ended or the engine no
             // longer runs on that connection (a next request then gets a new one, which the cancel cannot reach).
-            var cancelled: CancellationException? = null
-            cancelling?.let { running ->
-                val retired = try {
-                    !engine.runsOn(connection)
-                } catch (e: IllegalStateException) {
-                    // The engine's connection closing meanwhile: who owns it is unknown, so the cancel must end first.
-                    if (e is CancellationException) cancelled = e
-                    false
+            try {
+                var cancelled: Throwable? = null
+                cancelling?.let { running ->
+                    val retired = try {
+                        !engine.runsOn(connection)
+                    } catch (e: IllegalStateException) {
+                        // The engine's connection closing meanwhile: who owns it is unknown, so the cancel must end first.
+                        if (e is ControlFlowException || e is CancellationException) cancelled = e
+                        false
+                    }
+                    if (!retired) finishes(running, wait = true)
                 }
-                if (!retired) uninterruptibly { finishes(running, wait = true) }
+                cancelled?.let { throw it }
+            } finally {
+                release()
             }
-            release()
-            cancelled?.let { throw it }
         }
     }
 
@@ -171,19 +176,21 @@ private class StreamingRequest(
         Disposer.dispose(watch)
     }
 
-    /** Whether [cancelling] ended within the deadline (or ended or was retired, with [wait]); its failure is logged. */
+    /** Whether [cancelling] ended or was retired within the deadline (or at all, with [wait]); its failure is logged. */
     private fun finishes(cancelling: Future<*>, wait: Boolean = false): Boolean = try {
-        if (wait) {
+        val until = if (wait) 0L else System.nanoTime() + deadline.inWholeNanoseconds
+        val sliceLimit = TimeUnit.MILLISECONDS.toNanos(RECHECK_MILLIS)
+        uninterruptibly {
             while (true) {
+                val sliceNanos = if (wait) sliceLimit else minOf(maxOf(0L, until - System.nanoTime()), sliceLimit)
                 try {
-                    cancelling.get(RECHECK_MILLIS, TimeUnit.MILLISECONDS)
+                    cancelling.get(sliceNanos, TimeUnit.NANOSECONDS)
                     break
                 } catch (_: TimeoutException) {
                     if (retired()) break
+                    if (!wait && until - System.nanoTime() <= 0L) throw TimeoutException()
                 }
             }
-        } else {
-            cancelling.get(deadline.inWholeMilliseconds, TimeUnit.MILLISECONDS)
         }
         true
     } catch (_: TimeoutException) {
@@ -195,15 +202,17 @@ private class StreamingRequest(
 
     /**
      * Sends [request] to the session's engine and waits until the engine has handled it, however long that takes,
-     * or until the engine is disposed or the captured connection is retired.
+     * or until the engine is actually disposed (via [watch]) or the captured connection is retired.
+     * `JdbcEngine.isDisposed` is not used because it also turns true when any unrelated project closes.
      */
     private fun awaitHandled(request: DataRequest, what: String) {
+        if (watch.isDisposed) return
         val handled = CountDownLatch(1)
         sent = request to handled
         session.messageBus.dataProducer.processRequest(request)
         uninterruptibly {
             var warned = System.nanoTime()
-            while (!handled.await(RECHECK_MILLIS, TimeUnit.MILLISECONDS) && !engine.isDisposed && !retired()) {
+            while (!handled.await(RECHECK_MILLIS, TimeUnit.MILLISECONDS) && !watch.isDisposed && !retired()) {
                 if (System.nanoTime() - warned >= deadline.inWholeNanoseconds) {
                     LOG.warn("The $what of a streaming cancel is not handled after $deadline; still waiting")
                     warned = System.nanoTime()
@@ -214,7 +223,8 @@ private class StreamingRequest(
 
     private fun retired(): Boolean = try {
         DatabaseConnectionManager.getInstance().activeConnections.none { it === connection }
-    } catch (_: RuntimeException) {
+    } catch (e: RuntimeException) {
+        if (e is ControlFlowException || e is CancellationException) throw e
         // Unknown retirement is not permission to release an engine behind an outstanding connection cancel.
         false
     }
@@ -229,7 +239,17 @@ private class StreamingRequest(
                 val context = engine.requestContextIfAny?.takeIf { (it.request.owner as? SessionClient<*>)?.session === session }
                     ?: return@firstNotNullOfOrNull null
                 if (!engine.runsOn(connection) || !engine.isStreaming()) return@firstNotNullOfOrNull null
-                StreamingRequest(session, engine, context, connection, deadline)
+                val watch = Disposer.newCheckedDisposable("streaming cancel")
+                if (!Disposer.tryRegister(engine, watch)) {
+                    Disposer.dispose(watch)
+                    return@firstNotNullOfOrNull null
+                }
+                try {
+                    StreamingRequest(session, engine, context, connection, deadline, watch)
+                } catch (e: Throwable) {
+                    Disposer.dispose(watch)
+                    throw e
+                }
             }
     }
 }

@@ -22,6 +22,10 @@ import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.actionSystem.Presentation
 import com.intellij.openapi.actionSystem.impl.SimpleDataContext
+import com.intellij.openapi.application.ApplicationListener
+import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.ReadActionListener
+import com.intellij.openapi.application.ex.ApplicationEx
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.util.IconLoader
@@ -52,13 +56,15 @@ import dev.brikk.house.sql.intellij.testing.HostSqlExecutionContract
 class HostSqlClaimsTest : HostSqlTestCase() {
     private var reanalyses = 0
     private var claimed: (PsiLanguageInjectionHost) -> Boolean = { false }
+    private var aroundReanalyze: ((PsiFile, () -> Unit) -> Unit)? = null
 
     override val channel: HostSqlChannel by lazy {
         object : HostSqlChannel("claims") {
             override fun reanalyze(file: PsiFile) {
                 reanalyses++
                 check(reanalyses < 40) { "Reanalysis loop" }
-                super.reanalyze(file)
+                val hook = aroundReanalyze
+                if (hook != null) hook(file) { super.reanalyze(file) } else super.reanalyze(file)
             }
 
             override fun claimsHost(host: PsiLanguageInjectionHost) = claimed(host)
@@ -212,6 +218,64 @@ class HostSqlClaimsTest : HostSqlTestCase() {
         channel.requestReanalysis(myFixture.file)
         PlatformTestUtil.dispatchAllEventsInIdeEventQueue()
         assertEquals("SELECT 2", manager.getUnescapedText(checkNotNull(injected())))
+    }
+
+    fun testReanalysisRunsOutsideAReadAction() {
+        var value = "1"
+        claim = { host -> HostSqlClaim.Injected(postgres, HostSqlEntries(listOf(HostSqlEntry(TextRange(1, host.textLength - 1), "SELECT $value")))) }
+        open("SELECT 'SELECT 0'")
+        val manager = InjectedLanguageManager.getInstance(project)
+        assertEquals("SELECT 1", manager.getUnescapedText(checkNotNull(injected())))
+        val app = ApplicationManager.getApplication() as ApplicationEx
+        var readDepth = 0
+        var inReanalyze = false
+        var reanalyzeInsideRead = false
+        var writeActionsDuringReanalyze = 0
+        var writeInsideRead = false
+        app.addReadActionListener(object : ReadActionListener {
+            override fun readActionStarted(action: Class<*>) {
+                if (app.isDispatchThread) readDepth++
+            }
+
+            override fun readActionFinished(action: Class<*>) {
+                if (app.isDispatchThread) readDepth--
+            }
+        }, testRootDisposable)
+        app.addApplicationListener(object : ApplicationListener {
+            override fun beforeWriteActionStart(action: Any) {
+                if (app.isDispatchThread && inReanalyze) {
+                    writeActionsDuringReanalyze++
+                    if (readDepth > 0) writeInsideRead = true
+                }
+            }
+        }, testRootDisposable)
+        aroundReanalyze = { _, run ->
+            if (readDepth > 0) reanalyzeInsideRead = true
+            inReanalyze = true
+            try {
+                run()
+            } finally {
+                inReanalyze = false
+            }
+        }
+        try {
+            value = "2"
+            channel.requestReanalysis(myFixture.file)
+            PlatformTestUtil.dispatchAllEventsInIdeEventQueue()
+            assertEquals("SELECT 2", manager.getUnescapedText(checkNotNull(injected())))
+            DumbModeTestUtils.runInDumbModeSynchronously(project) {
+                value = "3"
+                channel.scheduleRetry(host())
+            }
+            PlatformTestUtil.dispatchAllEventsInIdeEventQueue()
+            assertEquals("SELECT 3", manager.getUnescapedText(checkNotNull(injected())))
+            assertEquals(2, reanalyses)
+            assertFalse("reanalyze must not run inside a read action", reanalyzeInsideRead)
+            assertTrue("dropPsiCaches acquires a write action during reanalysis", writeActionsDuringReanalyze >= 2)
+            assertFalse("dropPsiCaches write action must not run inside a read action", writeInsideRead)
+        } finally {
+            aroundReanalyze = null
+        }
     }
 
     fun testHostsOfOneFileShareARetryAndEachRevisionGetsOne() {

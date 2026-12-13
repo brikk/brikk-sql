@@ -22,6 +22,7 @@ import com.intellij.sql.psi.SqlReferenceExpression
 import com.intellij.sql.psi.SqlScopeProcessor
 import com.intellij.sql.psi.SqlTableType
 import com.intellij.sql.refactoring.extractFunction.SqlExtractFunctionHelper
+import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
 
 /**
@@ -106,10 +107,19 @@ public abstract class CHouseFamilyDialect(id: String) : SqlLanguageDialectBase(i
      * reflectively on the platform dialect.
      */
     public open fun isServerResolvedParameter(parameter: SqlParameter): Boolean =
-        serverResolvedParameter?.invoke(stock, parameter) == true
+        invokeServerResolvedParameter(serverResolvedParameter, parameter)
+
+    private fun invokeServerResolvedParameter(method: Method?, parameter: SqlParameter): Boolean = try {
+        method?.invoke(stock, parameter) == true
+    } catch (e: InvocationTargetException) {
+        throw e.targetException ?: e
+    }
 
     private companion object {
-        private val serverResolvedParameter: Method? =
-            runCatching { CHouseDialect::class.java.getMethod("isServerResolvedParameter", SqlParameter::class.java) }.getOrNull()
+        private val serverResolvedParameter: Method? = try {
+            CHouseDialect::class.java.getMethod("isServerResolvedParameter", SqlParameter::class.java)
+        } catch (_: NoSuchMethodException) {
+            null
+        }
     }
 }

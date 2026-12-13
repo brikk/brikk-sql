@@ -5,8 +5,14 @@ import com.intellij.lang.ParserDefinition
 import com.intellij.lang.PsiBuilder
 import com.intellij.lang.PsiParser
 import com.intellij.lang.annotation.HighlightSeverity
+import com.intellij.openapi.progress.EmptyProgressIndicator
+import com.intellij.openapi.progress.ProcessCanceledException
+import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.util.UserDataHolderEx
+import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiErrorElement
+import com.intellij.psi.PsiFile
 import com.intellij.psi.util.PsiTreeUtil
 import com.intellij.sql.psi.SqlCompositeElementTypes
 import dev.brikk.house.sql.intellij.fixture.CHouseFixtureDialect
@@ -15,6 +21,8 @@ import dev.brikk.house.sql.intellij.parser.CHouseFamilyParser
 import dev.brikk.house.sql.intellij.parser.CHouseFamilyParserDefinition
 import dev.brikk.house.sql.intellij.parser.consumeLenient
 import dev.brikk.house.sql.intellij.parser.wordAt
+import java.lang.reflect.InvocationTargetException
+import java.lang.reflect.Proxy
 
 /** A lenient fallback that records where the grammar gave up, as a plugin's statement rules may. */
 class ErrorRecordingParser : CHouseFamilyParser() {
@@ -90,5 +98,79 @@ class SubstrateErrorFilterTest : CHouseFixtureTestCase() {
         val (lenient, grammar) = errors()
         val filter = AllErrorFilter()
         assertTrue((grammar + lenient).none(filter::shouldHighlightErrorElement))
+    }
+
+    fun testCanceledProgressPropagatesAndDoesNotCacheFalse() {
+        configureCHouse("SELECT * FROM view(SELECT 1)")
+        val error = PsiTreeUtil.findChildrenOfType(myFixture.file, PsiErrorElement::class.java).first()
+        val filter = CoreJudgedErrorFilter()
+        val indicator = EmptyProgressIndicator().apply { cancel() }
+        var canceled = false
+        try {
+            ProgressManager.getInstance().executeProcessUnderProgress({
+                filter.shouldHighlightErrorElement(error)
+            }, indicator)
+        } catch (_: ProcessCanceledException) {
+            canceled = true
+        }
+        assertTrue("ProcessCanceledException must propagate out of coreParses", canceled)
+        assertFalse("cancellation must not cache false on the statement", filter.shouldHighlightErrorElement(error))
+    }
+
+    fun testCancellationAndErrorInsideCoreParsePropagateWithoutPoisoningCache() {
+        configureCHouse("SELECT * FROM view(SELECT 1)")
+        val error = PsiTreeUtil.findChildrenOfType(myFixture.file, PsiErrorElement::class.java).first()
+        val statement = generateSequence(error.parent) { it.parent }.takeWhile { it !is PsiFile }.last()
+        var textCalls = 0
+        val statementInterfaces = if (statement is UserDataHolderEx) {
+            arrayOf(PsiElement::class.java, UserDataHolderEx::class.java)
+        } else {
+            arrayOf(PsiElement::class.java)
+        }
+        val proxiedStatement = Proxy.newProxyInstance(PsiElement::class.java.classLoader, statementInterfaces) { proxy, method, args ->
+            when (method.name) {
+                "getText" -> when (++textCalls) {
+                    1 -> throw ProcessCanceledException()
+                    2 -> throw AssertionError("boom")
+                    else -> statement.text
+                }
+                "equals" -> args?.firstOrNull() === proxy || statement == args?.firstOrNull()
+                else -> try {
+                    method.invoke(statement, *(args ?: emptyArray()))
+                } catch (e: InvocationTargetException) {
+                    throw e.targetException
+                }
+            }
+        } as PsiElement
+        val proxiedError = Proxy.newProxyInstance(PsiErrorElement::class.java.classLoader, arrayOf(PsiErrorElement::class.java)) { proxy, method, args ->
+            when (method.name) {
+                "getParent" -> proxiedStatement
+                "equals" -> args?.firstOrNull() === proxy || error == args?.firstOrNull()
+                else -> try {
+                    method.invoke(error, *(args ?: emptyArray()))
+                } catch (e: InvocationTargetException) {
+                    throw e.targetException
+                }
+            }
+        } as PsiErrorElement
+        val filter = CoreJudgedErrorFilter()
+        var canceled = false
+        try {
+            filter.shouldHighlightErrorElement(proxiedError)
+        } catch (_: ProcessCanceledException) {
+            canceled = true
+        }
+        assertTrue("ProcessCanceledException thrown during core parse must propagate", canceled)
+        var errorPropagated = false
+        try {
+            filter.shouldHighlightErrorElement(proxiedError)
+        } catch (e: AssertionError) {
+            errorPropagated = e.message == "boom"
+        }
+        assertTrue("Error thrown during core parse must propagate", errorPropagated)
+        assertFalse("subsequent call parses cleanly without a poisoned cache", filter.shouldHighlightErrorElement(proxiedError))
+        assertEquals(3, textCalls)
+        assertFalse("successful parse is cached", filter.shouldHighlightErrorElement(proxiedError))
+        assertEquals(3, textCalls)
     }
 }

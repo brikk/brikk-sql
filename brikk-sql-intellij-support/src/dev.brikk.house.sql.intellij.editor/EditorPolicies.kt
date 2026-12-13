@@ -3,6 +3,7 @@ package dev.brikk.house.sql.intellij.editor
 import com.intellij.codeInsight.highlighting.HighlightErrorFilter
 import com.intellij.database.sql.common.impl.editor.SqlQuoteHandler
 import com.intellij.lang.Language
+import com.intellij.openapi.progress.ProgressManager
 import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiErrorElement
 import com.intellij.psi.PsiFile
@@ -11,6 +12,7 @@ import com.intellij.sql.psi.SqlElementTypes
 import com.intellij.sql.psi.SqlTokens
 import com.intellij.psi.util.CachedValueProvider
 import com.intellij.psi.util.CachedValuesManager
+import dev.brikk.house.sql.BrikkSqlError
 import dev.brikk.house.sql.ast.Command
 import dev.brikk.house.sql.parser.parseOne
 
@@ -51,7 +53,12 @@ public abstract class SubstrateErrorFilter(
     private fun coreParses(statement: PsiElement): Boolean {
         val dialect = coreDialect ?: return false
         return CachedValuesManager.getCachedValue(statement) {
-            val parsed = runCatching { parseOne(statement.text, dialect) }.getOrNull()
+            ProgressManager.checkCanceled()
+            val parsed = try {
+                parseOne(statement.text, dialect)
+            } catch (_: BrikkSqlError) {
+                null
+            }
             CachedValueProvider.Result.create(parsed != null && parsed !is Command, statement)
         }
     }

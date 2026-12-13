@@ -561,6 +561,8 @@ class StreamingCancelTest : BasePlatformTestCase() {
 
     fun testEngineDisposalAloneDoesNotReleaseTheInitialCancelFutureWait() = recoverWait("initial", dispose = true)
 
+    fun testConnectionRetirementReleasesTheInitialCancelFutureWait() = recoverWait("initial", dispose = false)
+
     fun testEngineDisposalAloneDoesNotReleaseTheFinalCancelFutureWait() = recoverWait("finally", dispose = true)
 
     fun testConnectionRetirementReleasesTheFinalCancelFutureWait() = recoverWait("finally", dispose = false)
@@ -644,6 +646,7 @@ class StreamingCancelTest : BasePlatformTestCase() {
             else assertEmpty(worker.failures)
             if (!dispose) {
                 assertFalse(active(connection))
+                if (kind == "initial") assertEquals("no redundant disconnect after retirement", 1, disconnects.size)
                 // Finish the old cleanup before reconnecting, without using it to release the worker or engine report.
                 releaseRequest.countDown()
                 if (kind == "disconnect") assertTrue(disconnectHandled.await(10, TimeUnit.SECONDS))
@@ -701,6 +704,52 @@ class StreamingCancelTest : BasePlatformTestCase() {
         } finally {
             releaseCancel.countDown()
             assertTrue(returned.await(10, TimeUnit.SECONDS))
+        }
+    }
+
+    fun testClosingAnotherProjectDoesNotReleaseTheStockCleanupWait() {
+        val console = open()
+        console.run("SELECT 1")
+        val other = PlatformTestUtil.loadAndOpenProject(Files.createDirectories(work.resolve("other-project-stock")), testRootDisposable)
+        try { assertNotSame(project, other) } finally { PlatformTestUtil.forceCloseProjectWithoutSaving(other) }
+        val cleanupBlocked = CountDownLatch(1)
+        val releaseCleanup = releaseLatch()
+        DataBus.addRootAuditor(project, object : DataAuditor {
+            override fun requestCancelStarted(context: DataRequest.Context, cancelRequest: DataRequest.Cancel?) {
+                if (cleanupBlocked.count > 0) {
+                    cleanupBlocked.countDown()
+                    check(releaseCleanup.await(120, TimeUnit.SECONDS))
+                }
+            }
+        }, testRootDisposable)
+        val request = stream(console, SlowStreamDriver.LAGGING)
+        val engine = engineOf(request)
+        val connection = connectionOf(request)
+        assertTrue("the platform sets this flag even for another project's close", engine.isDisposed)
+        assertTrue(active(connection))
+        val worker = cancelWorker()
+        val interceptor = StreamingCancelInterceptor(DialectDataSourceResolver(dataSource.dbms), worker)
+        try {
+            assertEquals(ExecutionClaim.HANDLED, interceptor.perform(cancelEvent(console)) {})
+            val reported = afterReport(request)
+            assertTrue("the stock cleanup reaches the request", cleanupBlocked.await(10, TimeUnit.SECONDS))
+            PlatformTestUtil.waitWithEventsDispatching("the engine parks at its finished report", { request in finished }, 20)
+            worker.awaitWait("awaitHandled")
+            val successor = console.submit("SELECT '${SlowStreamDriver.MARKER} next'")
+            assertFalse("closing another project must not release awaitHandled", worker.done.await(500, TimeUnit.MILLISECONDS))
+            assertEquals("the engine report is still held", 1L, reported.count)
+            assertEmpty("the next request waits for the stock cleanup", steps("next"))
+            releaseCleanup.countDown()
+            worker.awaitEnd()
+            assertEmpty(worker.failures)
+            assertTrue("the engine thread leaves its finished report", reported.await(10, TimeUnit.SECONDS))
+            PlatformTestUtil.waitWithEventsDispatching("the successor runs only after the stock cleanup finishes", { successor in finished }, 30)
+            assertEmpty(errorsOf(successor))
+            assertEquals("the successor is neither cancelled nor cleaned up", listOf("execute", "end"), steps("next").distinct())
+            assertEquals(steps("@next"), steps("@${SlowStreamDriver.LAGGING}"))
+        } finally {
+            releaseCleanup.countDown()
+            worker.awaitEnd()
         }
     }
 

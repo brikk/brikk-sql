@@ -7,6 +7,7 @@ import com.intellij.lang.injection.InjectedLanguageManager
 import com.intellij.lang.injection.MultiHostRegistrar
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.project.DumbService
+import com.intellij.openapi.util.Computable
 import com.intellij.openapi.util.Key
 import com.intellij.openapi.util.TextRange
 import com.intellij.psi.PsiElement
@@ -211,12 +212,12 @@ public open class HostSqlChannel(public val id: String) {
         ApplicationManager.getApplication().invokeLater({
             DumbService.getInstance(project).runWhenSmart {
                 // Application.runReadAction: not deprecated on 261-263, unlike Kotlin's runReadAction and ReadAction.run.
-                ApplicationManager.getApplication().runReadAction(Runnable {
-                    val current = pointer.element ?: return@Runnable
-                    // Every cached claim is asked again: the facts behind it may have changed.
-                    generation.incrementAndGet()
-                    reanalyze(current)
-                })
+                // Release the read action before reanalyze(), whose default dropPsiCaches() acquires a write action.
+                val current = ApplicationManager.getApplication().runReadAction(Computable<PsiFile?> { pointer.element })
+                    ?: return@runWhenSmart
+                // Every cached claim is asked again: the facts behind it may have changed.
+                generation.incrementAndGet()
+                reanalyze(current)
             }
         }, project.disposed)
     }
@@ -226,9 +227,15 @@ public open class HostSqlChannel(public val id: String) {
      * until PSI changes, so the PSI caches are dropped, not only the file's injected documents.
      */
     protected open fun reanalyze(file: PsiFile) {
-        PsiManager.getInstance(file.project).dropPsiCaches()
-        InjectedLanguageManager.getInstance(file.project).dropFileCaches(file)
-        DaemonCodeAnalyzer.getInstance(file.project).restart(file, "$id host SQL reanalysis")
+        val project = file.project
+        if (project.isDisposed) return
+        // dropPsiCaches acquires a write action and must not run inside a read action.
+        PsiManager.getInstance(project).dropPsiCaches()
+        ApplicationManager.getApplication().runReadAction(Runnable {
+            if (project.isDisposed || !file.isValid) return@Runnable
+            InjectedLanguageManager.getInstance(project).dropFileCaches(file)
+            DaemonCodeAnalyzer.getInstance(project).restart(file, "$id host SQL reanalysis")
+        })
     }
 }
 

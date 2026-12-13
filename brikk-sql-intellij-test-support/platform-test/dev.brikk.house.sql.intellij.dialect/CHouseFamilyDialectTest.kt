@@ -1,6 +1,7 @@
 package dev.brikk.house.sql.intellij.dialect
 
 import com.intellij.database.model.ObjectKind
+import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.psi.tree.IElementType
 import com.intellij.psi.util.PsiTreeUtil
 import com.intellij.sql.dialects.SqlLanguageDialect
@@ -11,7 +12,10 @@ import com.intellij.sql.psi.SqlTokens
 import dev.brikk.house.sql.intellij.fixture.CHouseFixtureDbms
 import dev.brikk.house.sql.intellij.fixture.CHouseFixtureDialect
 import dev.brikk.house.sql.intellij.fixture.CHouseFixtureTestCase
+import java.lang.reflect.InvocationTargetException
+import java.lang.reflect.Method
 import java.lang.reflect.Modifier
+import java.lang.reflect.Proxy
 
 class CHouseFamilyDialectTest : CHouseFixtureTestCase() {
     private val stock = CHouseDialect.INSTANCE
@@ -62,6 +66,45 @@ class CHouseFamilyDialectTest : CHouseFixtureTestCase() {
         assertEquals(true, platform.invoke(family, parameter))
     }
 
+    fun testServerResolvedParameterUnwrapsReflectiveFailures() {
+        // `{name:Type}` is only parsed as SqlParameter from 262+; `:id` yields a real SqlParameter on 261+ as well.
+        configureCHouse("SELECT * FROM t WHERE id = :id")
+        val parameter = requireNotNull(PsiTreeUtil.findChildOfType(myFixture.file, SqlParameter::class.java))
+        val helper = CHouseFamilyDialect::class.java.getDeclaredMethod("invokeServerResolvedParameter", Method::class.java, SqlParameter::class.java)
+            .apply { isAccessible = true }
+        val pceMethod = CHouseFamilyDialectTest::class.java.getDeclaredMethod("throwPce", SqlParameter::class.java).apply { isAccessible = true }
+        val errorMethod = CHouseFamilyDialectTest::class.java.getDeclaredMethod("throwError", SqlParameter::class.java).apply { isAccessible = true }
+        val trueMethod = CHouseFamilyDialectTest::class.java.getDeclaredMethod("returnTrue", SqlParameter::class.java).apply { isAccessible = true }
+        assertEquals(true, helper.invoke(family, trueMethod, parameter))
+        val pce = try {
+            helper.invoke(family, pceMethod, parameter)
+            null
+        } catch (e: InvocationTargetException) {
+            e.targetException
+        }
+        assertTrue("ProcessCanceledException must unwrap from InvocationTargetException: $pce", pce is ProcessCanceledException)
+        val err = try {
+            helper.invoke(family, errorMethod, parameter)
+            null
+        } catch (e: InvocationTargetException) {
+            e.targetException
+        }
+        assertTrue("Error must unwrap from InvocationTargetException: $err", err is AssertionError && err.message == "boom")
+        // On 263+, also verify the real reflective call site unwraps PCE directly.
+        if (runCatching { CHouseDialect::class.java.getMethod("isServerResolvedParameter", SqlParameter::class.java) }.isSuccess) {
+            val throwingParam = Proxy.newProxyInstance(SqlParameter::class.java.classLoader, arrayOf(SqlParameter::class.java)) { _, _, _ ->
+                throw ProcessCanceledException()
+            } as SqlParameter
+            var canceled = false
+            try {
+                family.isServerResolvedParameter(throwingParam)
+            } catch (_: ProcessCanceledException) {
+                canceled = true
+            }
+            assertTrue("ProcessCanceledException must propagate directly from isServerResolvedParameter", canceled)
+        }
+    }
+
     /** Fails when an IDE's platform dialect overrides a member this family does not delegate. */
     fun testEveryMemberTheStockDialectOverridesIsDelegated() {
         val missing = CHouseDialect::class.java.declaredMethods
@@ -72,5 +115,16 @@ class CHouseFamilyDialectTest : CHouseFixtureTestCase() {
             .map { it.name }
         assertEquals(emptyList<String>(), missing)
         assertTrue(SqlLanguageDialect::class.java.isAssignableFrom(CHouseFamilyDialect::class.java))
+    }
+
+    companion object {
+        @JvmStatic
+        fun throwPce(@Suppress("UNUSED_PARAMETER") parameter: SqlParameter): Boolean = throw ProcessCanceledException()
+
+        @JvmStatic
+        fun throwError(@Suppress("UNUSED_PARAMETER") parameter: SqlParameter): Boolean = throw AssertionError("boom")
+
+        @JvmStatic
+        fun returnTrue(@Suppress("UNUSED_PARAMETER") parameter: SqlParameter): Boolean = true
     }
 }
