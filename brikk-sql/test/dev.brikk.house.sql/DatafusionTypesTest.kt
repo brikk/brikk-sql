@@ -1,9 +1,12 @@
 package dev.brikk.house.sql
 
+import dev.brikk.house.sql.ast.Anonymous
 import dev.brikk.house.sql.ast.ColumnDef
 import dev.brikk.house.sql.ast.DType
 import dev.brikk.house.sql.ast.DataType
 import dev.brikk.house.sql.ast.Identifier
+import dev.brikk.house.sql.ast.Literal
+import dev.brikk.house.sql.ast.args
 import dev.brikk.house.sql.dialects.Dialects
 import dev.brikk.house.sql.optimizer.DatafusionTypes
 import dev.brikk.house.sql.optimizer.dataTypeFromStr
@@ -16,8 +19,15 @@ import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 
-/** Regressions for Arrow type field scanning in [DatafusionTypes] (RN-06). */
+/** Regressions for Arrow type field and `ai_decide` JSON scanning in [DatafusionTypes] (RN-06). */
 class DatafusionTypesTest {
+
+    private fun aiDecideType(questions: String): DataType = assertNotNull(
+        DatafusionTypes.infer(
+            Anonymous(args("this" to "ai_decide", "expressions" to listOf(Literal.string("body"), Literal.string(questions)))),
+            Dialects.SPICE,
+        )
+    )
 
     @Test
     fun malformedLongBackslashFieldsFinishLinearlyWithoutBacktrackingOrStackOverflow() {
@@ -102,5 +112,104 @@ class DatafusionTypesTest {
         )) {
             assertNull(DatafusionTypes.parse(bad), bad)
         }
+    }
+
+    @Test
+    fun longValidAndEscapedAiDecideJsonParsesLinearlyWithoutStackOverflow() {
+        val started = TimeSource.Monotonic.markNow()
+
+        val longPlainInstructions = "a".repeat(20_000)
+        val longPlainJson = """{"urgent":{"type":"noul","instructions":"$longPlainInstructions"}}"""
+        val longPlainType = aiDecideType(longPlainJson)
+        assertEquals(DType.STRUCT, longPlainType.thisArg)
+        assertEquals(listOf("urgent"), longPlainType.expressionsArg.map { ((it as ColumnDef).thisArg as Identifier).name })
+        val sqlShape = SqlFragment(
+            "WITH q AS (SELECT ai_decide('body', '$longPlainJson') AS d) SELECT q.d.urgent.probability FROM q",
+            "spice",
+        ).outputShape()
+        assertEquals("DOUBLE", sqlShape.columns.single().type)
+
+        val longEscapedInstructions = "\\\"".repeat(5_000) + "\\\\".repeat(5_000) + "{}[],:\\\"\\\\".repeat(1_000)
+        val longEscapedJson = """{"decision":{"type":"choice","instructions":"$longEscapedInstructions","criteria":{"yes":"ok"}}}"""
+        val longEscapedType = aiDecideType(longEscapedJson)
+        assertEquals(DType.STRUCT, longEscapedType.thisArg)
+        assertEquals(listOf("decision"), longEscapedType.expressionsArg.map { ((it as ColumnDef).thisArg as Identifier).name })
+        val escapedSqlShape = SqlFragment(
+            "WITH q AS (SELECT ai_decide('body', '$longEscapedJson') AS d) SELECT q.d.decision.choice FROM q",
+            "spice",
+        ).outputShape()
+        assertEquals("VARCHAR", escapedSqlShape.columns.single().type)
+
+        val longKey = "q".repeat(20_000)
+        val longKeyType = aiDecideType("""{"$longKey":{"type":"noul","instructions":"ok"}}""")
+        assertEquals(DType.STRUCT, longKeyType.thisArg)
+        assertEquals(listOf(longKey), longKeyType.expressionsArg.map { ((it as ColumnDef).thisArg as Identifier).name })
+
+        val escapedKeyCount = 5_000
+        val escapedBackslashKey = "\\\\".repeat(escapedKeyCount)
+        val escapedBackslashKeyType = aiDecideType("""{"$escapedBackslashKey":{"type":"noul","instructions":"ok"}}""")
+        assertEquals(DType.STRUCT, escapedBackslashKeyType.thisArg)
+        assertEquals(
+            listOf("\\".repeat(escapedKeyCount)),
+            escapedBackslashKeyType.expressionsArg.map { ((it as ColumnDef).thisArg as Identifier).name },
+        )
+
+        val escapedQuoteKey = "a\\\"".repeat(escapedKeyCount)
+        val escapedQuoteKeyType = aiDecideType("""{"$escapedQuoteKey":{"type":"noul","instructions":"ok"}}""")
+        assertEquals(DType.STRUCT, escapedQuoteKeyType.thisArg)
+        assertEquals(
+            listOf("a\"".repeat(escapedKeyCount)),
+            escapedQuoteKeyType.expressionsArg.map { ((it as ColumnDef).thisArg as Identifier).name },
+        )
+
+        assertTrue(started.elapsedNow() < 5.seconds, "long ai_decide JSON took too long: ${started.elapsedNow()}")
+    }
+
+    @Test
+    fun aiDecideJsonDuplicateKeyTrackingSemanticsArePreserved() {
+        val longEscapedValue = "\\\"".repeat(5_000) + "\\\\".repeat(5_000)
+        val duplicates = listOf(
+            // Top-level duplicate keys separated by a long escaped string value
+            """{"q":{"type":"noul","instructions":"$longEscapedValue"},"q":{"type":"noul","instructions":"b"}}""",
+            // Top-level duplicate keys via JSON unicode escape
+            "{\"q\":{\"type\":\"noul\",\"instructions\":\"a\"},\"\\u0071\":{\"type\":\"noul\",\"instructions\":\"b\"}}",
+            // Top-level duplicate escaped quote key vs unicode escape
+            "{\"a\\\"b\":{\"type\":\"noul\",\"instructions\":\"a\"},\"a\\u0022b\":{\"type\":\"noul\",\"instructions\":\"b\"}}",
+            // Nested duplicate key inside a question object
+            """{"q":{"type":"noul","instructions":"a","instructions":"b"}}""",
+            // Nested duplicate key inside choice criteria (including trailing escaped backslash)
+            """{"q":{"type":"choice","instructions":"pick","criteria":{"k\\":"one","k\\":"two"}}}""",
+            // Duplicate key inside an object nested in a score criteria array
+            """{"q":{"type":"score","instructions":"rate","criteria":[{"value":1,"label":"low","label":"dup"}]}}""",
+        )
+        for (json in duplicates) {
+            assertEquals(DType.UNKNOWN, aiDecideType(json).thisArg, "expected UNKNOWN for duplicate keys")
+            val shape = SqlFragment("SELECT ai_decide('body', '$json') AS d", "spice").outputShape()
+            assertEquals("UNKNOWN", shape.columns.single().type, "expected UNKNOWN output shape for duplicate keys")
+        }
+
+        // Distinct objects in a score criteria array may reuse the same keys without triggering duplicate detection.
+        val scoreArrayJson =
+            """{"q":{"type":"score","instructions":"rate","criteria":[{"value":1,"label":"low"},{"value":2,"label":"high"}]}}"""
+        val scoreType = aiDecideType(scoreArrayJson)
+        assertEquals(DType.STRUCT, scoreType.thisArg)
+        assertEquals(listOf("q"), scoreType.expressionsArg.map { ((it as ColumnDef).thisArg as Identifier).name })
+
+        // Structural tokens and fake duplicate keys inside escaped string values must not corrupt key tracking.
+        val structuralStringsJson =
+            """{"q1":{"type":"choice","instructions":"{\"q1\":1,\"q1\":2} \\\" } ] , : \\\\","criteria":{"a\\":"{\"a\\\\\":1}","b\"":"ok"}},"q2":{"type":"noul","instructions":"ok"}}"""
+        val structuralType = aiDecideType(structuralStringsJson)
+        assertEquals(DType.STRUCT, structuralType.thisArg)
+        assertEquals(listOf("q1", "q2"), structuralType.expressionsArg.map { ((it as ColumnDef).thisArg as Identifier).name })
+
+        // Distinct keys differing only by escaped backslash vs escaped quote are both retained.
+        val distinctEscapedKeysJson =
+            """{"a\\":{"type":"noul","instructions":"one"},"a\"":{"type":"noul","instructions":"two"}}"""
+        val distinctEscapedType = aiDecideType(distinctEscapedKeysJson)
+        assertEquals(DType.STRUCT, distinctEscapedType.thisArg)
+        assertEquals(
+            listOf("a\"", "a\\"),
+            distinctEscapedType.expressionsArg.map { ((it as ColumnDef).thisArg as Identifier).name },
+        )
     }
 }

@@ -9,7 +9,6 @@ import kotlin.Boolean
 /** Arrow names are analysis data, not SQL cast syntax. Retain width, units, zones and container identity. */
 internal object DatafusionTypes {
     const val NATIVE = BrikkMetaKeys.DATAFUSION_ARROW_TYPE
-    private val JSON_TOKEN = Regex("\"(?:[^\"\\\\]|\\\\.)*\"|[{}\\[\\],:]")
     private val primitive = mapOf(
         "Null" to DType.NULL, "Boolean" to DType.BOOLEAN,
         "Int8" to DType.TINYINT, "Int16" to DType.SMALLINT, "Int32" to DType.INT, "Int64" to DType.BIGINT,
@@ -246,18 +245,32 @@ internal object DatafusionTypes {
     private fun duplicateJsonKeys(text: String): Boolean {
         class ObjectKeys(val keys: MutableSet<String> = mutableSetOf(), var expectingKey: Boolean = true)
         val stack = mutableListOf<ObjectKeys?>()
-        for (match in JSON_TOKEN.findAll(text)) {
-            val token = match.value
-            when (token) {
-                "{" -> stack.add(ObjectKeys())
-                "[" -> stack.add(null)
-                "}", "]" -> stack.removeAt(stack.lastIndex)
-                "," -> stack.lastOrNull()?.expectingKey = true
-                ":" -> stack.lastOrNull()?.expectingKey = false
-                else -> stack.lastOrNull()?.takeIf { it.expectingKey }?.let {
-                    if (!it.keys.add(Json.parseToJsonElement(token).jsonPrimitive.content)) return true
-                    it.expectingKey = false
+        var i = 0
+        // Scan iteratively; a repeated regex alternation over long JSON strings can exhaust the JVM stack.
+        while (i < text.length) {
+            when (text[i]) {
+                '{' -> { stack.add(ObjectKeys()); i++ }
+                '[' -> { stack.add(null); i++ }
+                '}', ']' -> { if (stack.isNotEmpty()) stack.removeAt(stack.lastIndex); i++ }
+                ',' -> { stack.lastOrNull()?.expectingKey = true; i++ }
+                ':' -> { stack.lastOrNull()?.expectingKey = false; i++ }
+                '"' -> {
+                    val start = i++
+                    while (i < text.length) {
+                        when (text[i]) {
+                            '"' -> break
+                            '\\' -> i += 2
+                            else -> i++
+                        }
+                    }
+                    val end = if (i < text.length) i + 1 else text.length
+                    i = end
+                    stack.lastOrNull()?.takeIf { it.expectingKey }?.let {
+                        if (!it.keys.add(Json.parseToJsonElement(text.substring(start, end)).jsonPrimitive.content)) return true
+                        it.expectingKey = false
+                    }
                 }
+                else -> i++
             }
         }
         return false
