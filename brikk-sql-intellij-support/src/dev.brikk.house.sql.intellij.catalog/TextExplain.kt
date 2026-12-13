@@ -20,6 +20,7 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.popup.JBPopupFactory
 import com.intellij.ui.components.JBScrollPane
 import com.intellij.util.ui.JBUI
+import dev.brikk.house.sql.dialects.Dialects
 import dev.brikk.house.sql.intellij.ActionInterceptor
 import dev.brikk.house.sql.intellij.CooperativeActionConfiguration
 import dev.brikk.house.sql.intellij.ExecutionClaim
@@ -130,10 +131,17 @@ public abstract class TextExplainService(protected val project: Project, private
             is ExplainPreparation.Ready -> prepared
             is ExplainPreparation.Refused -> return ExplainOutcome.Refused(prepared.reason)
         }
-        val namespace = when (val current = console.currentNamespace?.takeIf { namesOf(it).isNotEmpty() }) {
+        val namespace = when (val current = console.currentNamespace?.takeIf { rawNamesOf(it).isNotEmpty() }) {
             null -> null
             else -> {
-                val names = namesOf(current).joinToString(".")
+                val rawNames = rawNamesOf(current)
+                val names = rawNames.filter(String::isNotBlank).joinToString(".")
+                if (rawNames.any { it.any(::isUnsafeControlChar) }) {
+                    return ExplainOutcome.Refused("The console's namespace cannot be switched to safely on another connection.")
+                }
+                if ('\\' in Dialects.forName(profile.dialect).tokenizerConfig.identifierEscapes && rawNames.any { '\\' in it }) {
+                    return ExplainOutcome.Refused("The console's namespace ($names) cannot be switched to safely on another connection.")
+                }
                 val strategy = profile.searchPath
                     ?: return ExplainOutcome.Refused("The console's namespace ($names) cannot be set on another connection: the dialect has no search path strategy.")
                 strategy.switchSql(SearchPath.of(current))
@@ -151,8 +159,8 @@ public abstract class TextExplainService(protected val project: Project, private
             .firstOrNull { pattern -> runCatching { Regex(pattern.pattern).containsMatchIn(text) }.getOrDefault(false) }
             ?.pattern
 
-    private fun namesOf(path: ObjectPath): List<String> =
-        generateSequence(path) { it.parent }.mapNotNull { it.name?.takeIf(String::isNotBlank) }.toList()
+    private fun rawNamesOf(path: ObjectPath): List<String> =
+        generateSequence(path) { it.parent }.mapNotNull { it.name?.takeIf { n -> n.isNotBlank() || n.any(::isUnsafeControlChar) } }.toList()
 
     private fun prepare(text: String): ExplainPreparation {
         val pipe = profile.pipe

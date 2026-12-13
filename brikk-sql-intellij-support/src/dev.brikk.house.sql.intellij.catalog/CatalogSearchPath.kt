@@ -38,9 +38,10 @@ public sealed interface NamespaceProbe {
 
 /**
  * A [CatalogSearchPathStrategy] from statement templates and read-back probes. Templates take
- * `{catalog}` and `{schema}`, each replaced by the name quoted with [quote] (a doubled quote stands for
- * itself): [useSchema] switches to a schema of a catalog, [useBareSchema] to a schema without a catalog
- * and [useCatalog] to a catalog alone; a null template cannot switch to that shape.
+ * `{catalog}` and `{schema}`, each replaced by the name quoted with [quote] (a doubled quote stands
+ * for itself); empty names and names with NUL or control/line-break characters are refused (`null`).
+ * [useSchema] switches to a schema of a catalog, [useBareSchema] to a schema without a catalog and
+ * [useCatalog] to a catalog alone; a null or blank template cannot switch to that shape.
  *
  * The read-back tries [catalogProbes] in order until one names a catalog, else uses [defaultCatalog],
  * and likewise [schemaProbes]. Probes with the same SQL run it once. Without a catalog the path is
@@ -83,17 +84,34 @@ public class CatalogSchemaSearchPath(
         val catalog = probe(catalogProbes) ?: defaultCatalog ?: return null
         val schema = probe(schemaProbes)
         if (schema == null && schemaRequired) return null
+        if (!isSafeIdentifier(catalog) || (schema != null && !isSafeIdentifier(schema))) return null
         val catalogPath = ObjectPath.create(catalog, ObjectKind.DATABASE)
         return SearchPath.of(schema?.let { catalogPath.append(it, ObjectKind.SCHEMA) } ?: catalogPath)
     }
 
-    /** One pass over the template, so an inserted name is never read as a token. */
-    private fun String.fill(catalog: String?, schema: String?): String = TOKEN.replace(this) { token ->
-        val name = if (token.value == "{catalog}") catalog else schema
-        name?.let(::quoted).orEmpty()
+    /** One pass over the template, so an inserted name is never read as a token; null if a name or template is unusable. */
+    private fun String.fill(catalog: String?, schema: String?): String? {
+        if (isBlank()) return null
+        val quotedCatalog = catalog?.let { quoted(it) ?: return null }
+        val quotedSchema = schema?.let { quoted(it) ?: return null }
+        var missing = false
+        val filled = TOKEN.replace(this) { token ->
+            val replacement = if (token.value == "{catalog}") quotedCatalog else quotedSchema
+            if (replacement == null) {
+                missing = true
+                ""
+            } else replacement
+        }
+        return filled.takeUnless { missing }
     }
 
-    private fun quoted(name: String): String = "$quote${name.replace("$quote", "$quote$quote")}$quote"
+    private fun quoted(name: String): String? {
+        if (!isSafeIdentifier(name) || isUnsafeControlChar(quote)) return null
+        return "$quote${name.replace("$quote", "$quote$quote")}$quote"
+    }
+
+    private fun isSafeIdentifier(name: String): Boolean =
+        name.isNotEmpty() && name.none(::isUnsafeControlChar)
 
     private fun read(connection: DatabaseConnectionCore, probe: NamespaceProbe, cache: MutableMap<String, List<Map<String, String?>>>): String? {
         val sql = when (probe) {
@@ -147,3 +165,6 @@ public class CatalogSchemaSearchPath(
         val TOKEN = Regex("""\{(?:catalog|schema)}""")
     }
 }
+
+internal fun isUnsafeControlChar(c: Char): Boolean =
+    c.isISOControl() || c == '\u2028' || c == '\u2029'
