@@ -445,8 +445,11 @@ open class TrinoParser(
     }
 
     override fun parseAtTimeZone(this_: Expression?): Expression? {
+        val atToken = currToken
         if (matchTextSeq("AT", "LOCAL")) {
-            return parseAtTimeZone(expression(AtLocal(args("this" to this_))))
+            return withRecursionBudget(atToken) {
+                parseAtTimeZone(expression(AtLocal(args("this" to this_))))
+            }
         }
         return super.parseAtTimeZone(this_)
     }

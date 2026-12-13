@@ -696,7 +696,12 @@ open class ClickhouseParser(
     }
 
     override fun parseAtTimeZone(this_: Expression?): Expression? {
-        if (matchTextSeq("AT", "LOCAL")) return parseAtTimeZone(expression(ClickhouseAtLocal(args("this" to this_))))
+        val atToken = currToken
+        if (matchTextSeq("AT", "LOCAL")) {
+            return withRecursionBudget(atToken) {
+                parseAtTimeZone(expression(ClickhouseAtLocal(args("this" to this_))))
+            }
+        }
         return super.parseAtTimeZone(this_)
     }
 

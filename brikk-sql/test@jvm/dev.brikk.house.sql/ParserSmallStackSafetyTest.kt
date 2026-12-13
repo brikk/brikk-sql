@@ -79,17 +79,30 @@ class ParserSmallStackSafetyTest {
     }
 
     @Test
-    fun dialectRecursiveOverridesConvertRemainingStackOverflowToParseError() {
+    fun dialectRecursiveOverridesEnforceBudgetOn512KiBStack() {
         runOnSmallStack(512L * 1024L) {
-            val trinoSql = "SELECT x" + " AT LOCAL".repeat(8_000)
-            val trinoError = assertFailsWith<ParseError> { Dialects.TRINO.parseOne(trinoSql) }
-            assertEquals("Nesting too deep", trinoError.errors.single().description)
-            assertNotNull(trinoError.errors.single().start)
-
-            val duckdbSql = "PREPARE p AS ".repeat(8_000) + "SELECT 1"
-            val duckdbError = assertFailsWith<ParseError> { Dialects.DUCKDB.parseOne(duckdbSql) }
-            assertEquals("Nesting too deep", duckdbError.errors.single().description)
-            assertNotNull(duckdbError.errors.single().start)
+            for ((dialect, sql) in listOf(
+                Dialects.TRINO to ("SELECT x" + " AT LOCAL".repeat(200)),
+                Dialects.TRINO to ("SELECT x" + " AT LOCAL".repeat(4_000)),
+                Dialects.CLICKHOUSE to ("SELECT x" + " AT LOCAL".repeat(200)),
+                Dialects.CLICKHOUSE to ("EXPLAIN ANALYZE ".repeat(200) + "SELECT 1"),
+                Dialects.CLICKHOUSE to ("CREATE HANDLER h URL 'http://example.com' AS ".repeat(200) + "SELECT 1"),
+                Dialects.DUCKDB to ("PREPARE p AS ".repeat(200) + "SELECT 1"),
+                Dialects.DUCKDB to ("PREPARE p AS ".repeat(4_000) + "SELECT 1"),
+                Dialects.DUCKDB to ("EXPLAIN PREPARE p AS ".repeat(100) + "SELECT 1"),
+                Dialects.DATAFUSION to ("EXPLAIN ".repeat(200) + "SELECT 1"),
+                Dialects.DATAFUSION to ("PREPARE p AS ".repeat(200) + "SELECT 1"),
+                Dialects.SPICE to ("EXPLAIN ".repeat(200) + "SELECT 1"),
+                Dialects.SPICE to ("PREPARE p AS ".repeat(200) + "SELECT 1"),
+            )) {
+                val error = assertFailsWith<ParseError> { dialect.parseOne(sql) }
+                val info = error.errors.single()
+                assertEquals("Nesting too deep", info.description)
+                assertNotNull(info.line)
+                assertNotNull(info.col)
+                assertNotNull(info.start)
+                assertNotNull(info.end)
+            }
         }
     }
 

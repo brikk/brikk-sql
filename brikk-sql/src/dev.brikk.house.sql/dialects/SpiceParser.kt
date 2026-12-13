@@ -59,8 +59,8 @@ class SpiceParser(errorLevel: ErrorLevel? = null, tokenizerConfig: TokenizerConf
             fail("Backtick identifiers are not supported by Spice's PostgreSQL parser profile")
         }
         val result = when {
-            matchTextSeq("EXPLAIN") -> parseSpiceExplain()
-            matchTextSeq("PREPARE") -> parseSpicePrepare()
+            matchTextSeq("EXPLAIN") -> withRecursionBudget(head) { parseSpiceExplain() }
+            matchTextSeq("PREPARE") -> withRecursionBudget(head) { parseSpicePrepare() }
             matchTextSeq("EXECUTE") -> parseSpiceExecute()
             matchTextSeq("SHOW") -> parseSpiceShow()
             matchTextSeq("RESET") -> SpiceReset(args("this" to parseSettingName()))

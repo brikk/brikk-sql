@@ -382,8 +382,9 @@ open class DuckdbParser(
             return parseAsCommand(start)
         }
         if (currToken.tokenType !in setOf(TokenType.IDENTIFIER, TokenType.STRING) && currToken.text.equals("EXPLAIN", true)) {
+            val explainToken = currToken
             advance()
-            return parseDuckdbExplain()
+            return withRecursionBudget(explainToken) { parseDuckdbExplain() }
         }
         if (currToken.tokenType !in setOf(TokenType.IDENTIFIER, TokenType.STRING)) {
             if (currToken.text.equals("REGISTER", true) && nextToken.text.equals("EXTERNAL", true)) {
@@ -417,11 +418,14 @@ open class DuckdbParser(
                 "from_" to dev.brikk.house.sql.ast.From(args("this" to table)),
             ))))
         }
+        val prepareToken = currToken
         if (matchTextSeq("PREPARE")) {
-            val name = parseIdVar() ?: raiseError("Expected prepared statement name")
-            if (!matchTextSeq("AS")) raiseError("Expected AS after prepared statement name")
-            val body = parseStatement() ?: raiseError("Expected prepared statement body")
-            return expression(DuckdbPrepare(args("this" to name, "expression" to body)))
+            return withRecursionBudget(prepareToken) {
+                val name = parseIdVar() ?: raiseError("Expected prepared statement name")
+                if (!matchTextSeq("AS")) raiseError("Expected AS after prepared statement name")
+                val body = parseStatement() ?: raiseError("Expected prepared statement body")
+                expression(DuckdbPrepare(args("this" to name, "expression" to body)))
+            }
         }
         if (matchTextSeq("EXECUTE")) {
             val name = parseIdVar() ?: raiseError("Expected prepared statement name")

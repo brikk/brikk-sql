@@ -201,6 +201,86 @@ class ParserStackSafetyTest {
     }
 
     @Test
+    fun dialectRecursiveOverridesEnforceRecursionBudget() {
+        assertDepthError(
+            "SELECT x\n" + "AT LOCAL ".repeat(200),
+            dialect = Dialects.TRINO,
+            expectedLine = 2,
+            expectedHighlight = "AT",
+        )
+        assertDepthError(
+            "SELECT x\n" + "AT LOCAL AT TIME ZONE 'UTC' ".repeat(100),
+            dialect = Dialects.TRINO,
+            expectedLine = 2,
+            expectedHighlight = "AT",
+        )
+        assertDepthError(
+            "SELECT x\n" + "AT LOCAL ".repeat(200),
+            dialect = Dialects.CLICKHOUSE,
+            expectedLine = 2,
+            expectedHighlight = "AT",
+        )
+        assertDepthError(
+            "SELECT x\n" + "AT LOCAL AT TIME ZONE 'UTC' ".repeat(100),
+            dialect = Dialects.CLICKHOUSE,
+            expectedLine = 2,
+            expectedHighlight = "AT",
+        )
+        assertDepthError(
+            "EXPLAIN ANALYZE ".repeat(200) + "SELECT 1",
+            dialect = Dialects.CLICKHOUSE,
+            expectedHighlight = "EXPLAIN",
+        )
+        assertDepthError(
+            "EXPLAIN WHATIF ".repeat(200) + "SELECT 1",
+            dialect = Dialects.CLICKHOUSE,
+            expectedHighlight = "EXPLAIN",
+        )
+        assertDepthError(
+            "CREATE HANDLER h URL 'http://example.com' AS ".repeat(200) + "SELECT 1",
+            dialect = Dialects.CLICKHOUSE,
+            expectedHighlight = "CREATE",
+        )
+        assertDepthError(
+            "PREPARE p AS ".repeat(200) + "SELECT 1",
+            dialect = Dialects.DUCKDB,
+            expectedHighlight = "PREPARE",
+        )
+        assertDepthError(
+            "EXPLAIN PREPARE p AS ".repeat(100) + "SELECT 1",
+            dialect = Dialects.DUCKDB,
+        )
+        assertDepthError(
+            "EXPLAIN ".repeat(200) + "SELECT 1",
+            dialect = Dialects.DATAFUSION,
+            expectedHighlight = "EXPLAIN",
+        )
+        assertDepthError(
+            "PREPARE p AS ".repeat(200) + "SELECT 1",
+            dialect = Dialects.DATAFUSION,
+            expectedHighlight = "PREPARE",
+        )
+        assertDepthError(
+            "EXPLAIN PREPARE p AS ".repeat(100) + "SELECT 1",
+            dialect = Dialects.DATAFUSION,
+        )
+        assertDepthError(
+            "EXPLAIN ".repeat(200) + "SELECT 1",
+            dialect = Dialects.SPICE,
+            expectedHighlight = "EXPLAIN",
+        )
+        assertDepthError(
+            "PREPARE p AS ".repeat(200) + "SELECT 1",
+            dialect = Dialects.SPICE,
+            expectedHighlight = "PREPARE",
+        )
+        assertDepthError(
+            "EXPLAIN PREPARE p AS ".repeat(100) + "SELECT 1",
+            dialect = Dialects.SPICE,
+        )
+    }
+
+    @Test
     fun tryParseDoesNotSwallowDepthExhaustion() {
         assertDepthError("SELECT 1 LIMIT " + "NOT ".repeat(200) + "1", expectedHighlight = "NOT")
         assertDepthError("SELECT * FROM t, " + "FROM ".repeat(200) + "u", expectedHighlight = "FROM")
@@ -238,6 +318,30 @@ class ParserStackSafetyTest {
         parseOne("SELECT 1 LIMIT " + "NOT ".repeat(3) + "1")
         parseOne("SELECT * FROM t, " + "FROM ".repeat(3) + "u")
         parseOne("SELECT * FROM JSON_TABLE(x, '$' " + "COLUMNS NESTED ".repeat(3) + "COLUMNS (a INT))")
+
+        // Moderate valid dialect recursive inputs parse and generate cleanly.
+        for ((dialect, sql) in listOf(
+            Dialects.TRINO to "SELECT x AT LOCAL",
+            Dialects.TRINO to ("SELECT x" + " AT LOCAL".repeat(8)),
+            Dialects.TRINO to "SELECT x AT TIME ZONE 'UTC' AT LOCAL",
+            Dialects.CLICKHOUSE to "SELECT x AT LOCAL",
+            Dialects.CLICKHOUSE to ("SELECT x" + " AT LOCAL".repeat(8)),
+            Dialects.CLICKHOUSE to "SELECT x AT TIME ZONE 'UTC' AT LOCAL",
+            Dialects.CLICKHOUSE to "EXPLAIN ANALYZE SELECT 1",
+            Dialects.CLICKHOUSE to "CREATE HANDLER h URL 'http://example.com' AS SELECT 1",
+            Dialects.DUCKDB to "PREPARE p AS SELECT 1",
+            Dialects.DUCKDB to ("PREPARE p AS ".repeat(3) + "SELECT 1"),
+            Dialects.DUCKDB to "EXPLAIN PREPARE p AS SELECT 1",
+            Dialects.DATAFUSION to "EXPLAIN SELECT 1",
+            Dialects.DATAFUSION to ("EXPLAIN ".repeat(3) + "SELECT 1"),
+            Dialects.DATAFUSION to "PREPARE p AS SELECT 1",
+            Dialects.DATAFUSION to ("PREPARE p AS ".repeat(3) + "SELECT 1"),
+            Dialects.DATAFUSION to "EXPLAIN PREPARE p AS SELECT 1",
+            Dialects.SPICE to "EXPLAIN SELECT 1",
+            Dialects.SPICE to "PREPARE p AS SELECT 1",
+        )) {
+            assertTrue(dialect.generate(dialect.parseOne(sql)).isNotEmpty())
+        }
 
         val flatCase = "SELECT CASE " + (1..500).joinToString(" ") { "WHEN a = $it THEN $it" } + " ELSE 0 END"
         assertTrue(parseOne(flatCase) is Select)

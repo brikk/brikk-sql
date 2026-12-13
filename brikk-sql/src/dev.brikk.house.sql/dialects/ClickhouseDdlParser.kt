@@ -21,17 +21,19 @@ open class ClickhouseDdlParser(errorLevel: ErrorLevel? = null, tokenizerConfig: 
         if (matchTextSeq("EXPLAIN")) {
             if (matchTexts(setOf("ANALYZE", "WHATIF"))) {
                 val kind = prevToken.text.uppercase()
-                val settings = if (nextToken.tokenType == TokenType.EQ) parseNativeSettings(false) else null
-                val query = parseStatement() ?: return raiseError("Expected explained query")
-                if (query !is Query && query !is Insert && query !is Create && query !is ClickhouseSystem)
-                    raiseError("Unsupported explained statement")
-                return expression(ClickhouseExplain(args("this" to query, "kind" to kind, "settings" to settings)), token = head)
+                return withRecursionBudget(head) {
+                    val settings = if (nextToken.tokenType == TokenType.EQ) parseNativeSettings(false) else null
+                    val query = parseStatement() ?: return@withRecursionBudget raiseError("Expected explained query")
+                    if (query !is Query && query !is Insert && query !is Create && query !is ClickhouseSystem)
+                        raiseError("Unsupported explained statement")
+                    expression(ClickhouseExplain(args("this" to query, "kind" to kind, "settings" to settings)), token = head)
+                }
             }
             return nativeRawCommand(head)
         }
         if (matchTexts(setOf("CREATE", "ALTER", "DROP"))) {
             val kind = prevToken.text.uppercase()
-            if (matchTextSeq("HANDLER")) return parseHandler(kind)
+            if (matchTextSeq("HANDLER")) return withRecursionBudget(head) { parseHandler(kind) }
             if (kind == "CREATE" && matchTextSeq("TOKEN")) return parseToken()
             if (kind == "CREATE" && matchTextSeq("HYPOTHETICAL", "INDEX")) return parseHypotheticalIndex()
             if (kind != "DROP" && matchTextSeq("USER") && tokens.drop(index).any {

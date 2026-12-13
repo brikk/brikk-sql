@@ -1183,7 +1183,7 @@ open class Parser(
         throw RecursionLimitExceeded(parseError("Nesting too deep", errorToken))
     }
 
-    private inline fun <T> withRecursionBudget(token: Token? = null, block: () -> T): T {
+    private inline fun <T> withinRecursionBudget(token: Token? = null, block: () -> T): T {
         if (recursionDepth >= MAX_RECURSION_DEPTH) throwRecursionLimitExceeded(token)
         recursionDepth += 1
         return try {
@@ -1192,6 +1192,10 @@ open class Parser(
             recursionDepth -= 1
         }
     }
+
+    /** Budgets recursive descent in dialect overrides against [MAX_RECURSION_DEPTH]. */
+    protected fun <T> withRecursionBudget(token: Token? = null, block: () -> T): T =
+        withinRecursionBudget(token, block)
 
     private fun validateNesting(rawTokens: List<Token>) {
         var depth = 0
@@ -1435,7 +1439,7 @@ open class Parser(
         val wrapped = match(TokenType.L_PAREN)
         if (!wrapped) {
             if (!optional) raiseError("Expecting (")
-            return withRecursionBudget(currentErrorToken()) { parseMethod() }
+            return withinRecursionBudget(currentErrorToken()) { parseMethod() }
         }
         val parseResult = parseMethod()
         matchRParen()
@@ -1479,7 +1483,7 @@ open class Parser(
             }
 
             val comments = prevComments
-            val rhs = withRecursionBudget(operatorToken) { parseAssignment() }
+            val rhs = withinRecursionBudget(operatorToken) { parseAssignment() }
             this_ = expression(
                 assignmentTable.getValue(operatorToken.tokenType)(
                     args("this" to this_, "expression" to rhs)
@@ -1661,7 +1665,7 @@ open class Parser(
         if (matchTextSeq("DISTINCT", "FROM")) {
             val distinctToken = prevToken
             val factory: NodeFactory = if (negate) ::NullSafeEQ else ::NullSafeNEQ
-            val rhs = withRecursionBudget(distinctToken) { parseIsRhs(distinct = true) }
+            val rhs = withinRecursionBudget(distinctToken) { parseIsRhs(distinct = true) }
             return buildPredicate(factory(args("this" to this_, "expression" to rhs)))
         }
 
@@ -1892,7 +1896,7 @@ open class Parser(
     open fun parseUnary(): Expression? {
         if (matchSet(unaryParsers.keys)) {
             val operatorToken = prevToken
-            return withRecursionBudget(operatorToken) {
+            return withinRecursionBudget(operatorToken) {
                 unaryParsers.getValue(operatorToken.tokenType)(this)
             }
         }
@@ -1903,7 +1907,7 @@ open class Parser(
     open fun parseAtTimeZone(this_: Expression?): Expression? {
         val atToken = currToken
         if (!matchTextSeq("AT", "TIME", "ZONE")) return this_
-        return withRecursionBudget(atToken) {
+        return withinRecursionBudget(atToken) {
             parseAtTimeZone(
                 expression(AtTimeZone(args("this" to this_, "zone" to parseUnary())))
             )
@@ -1917,7 +1921,7 @@ open class Parser(
         if (!currToken.exists) return null
 
         val statementToken = currToken
-        return withRecursionBudget(statementToken) {
+        return withinRecursionBudget(statementToken) {
             if (matchSet(statementParsers.keys)) {
                 val comments = prevComments
                 val stmt = statementParsers.getValue(prevToken.tokenType)(this)
@@ -2064,7 +2068,7 @@ open class Parser(
         var from = if (match(TokenType.FROM, advance = false)) {
             val fromToken = currToken
             hasFromFirstQuery = true
-            withRecursionBudget(fromToken) {
+            withinRecursionBudget(fromToken) {
                 parseFrom(joins = true, consumePipe = true)
             }
         } else {
@@ -2085,7 +2089,7 @@ open class Parser(
 
         if (match(TokenType.SELECT)) {
             val selectToken = prevToken
-            this_ = withRecursionBudget(selectToken) {
+            this_ = withinRecursionBudget(selectToken) {
                 val comments = prevComments
 
                 val hint = parseHint()
@@ -2189,7 +2193,7 @@ open class Parser(
             this_ = parseQueryModifiers(this_)
         } else if (match(TokenType.SUMMARIZE)) {
             val summarizeToken = prevToken
-            return withRecursionBudget(summarizeToken) {
+            return withinRecursionBudget(summarizeToken) {
                 val table = match(TokenType.TABLE)
                 val inner = parseSelect() ?: parseString() ?: parseTable()
                 expression(Summarize(args("this" to inner, "table" to table)))
@@ -2742,7 +2746,7 @@ open class Parser(
             !(kind != null && (kind.tokenType == TokenType.CROSS || kind.tokenType == TokenType.ARRAY))
         ) {
             val innerIndex = index
-            var joins: MutableList<Expression>? = withRecursionBudget(currToken) {
+            var joins: MutableList<Expression>? = withinRecursionBudget(currToken) {
                 parseJoins(aliasTokens = aliasTokens).toMutableList()
             }
 
@@ -3103,7 +3107,7 @@ open class Parser(
         val startIndex = index
         if (match(TokenType.STREAM)) {
             val streamToken = prevToken
-            val this_ = withRecursionBudget(streamToken) { tryParse({ parseTable() }) }
+            val this_ = withinRecursionBudget(streamToken) { tryParse({ parseTable() }) }
             if (this_ != null) {
                 return raiseError("STREAM tables are not supported yet")
             }
@@ -3124,7 +3128,7 @@ open class Parser(
         }
 
         val lateralToken = prevToken
-        return withRecursionBudget(lateralToken) {
+        return withinRecursionBudget(lateralToken) {
             var this_: Expression? = parseSelect(table = true)
             val view = if (crossApply == null) match(TokenType.VIEW) else false
             val outer = if (crossApply == null) match(TokenType.OUTER) else false
@@ -4462,7 +4466,7 @@ open class Parser(
         if (!match(TokenType.INTERVAL) && requireInterval) return null
         val intervalToken = if (requireInterval) prevToken else currToken
 
-        return withRecursionBudget(intervalToken) {
+        return withinRecursionBudget(intervalToken) {
             val this_: Expression? = if (match(TokenType.STRING, advance = false)) {
                 parsePrimary()
             } else {
@@ -4668,7 +4672,7 @@ open class Parser(
 
         if (nested && match(TokenType.LT)) {
             val ltToken = prevToken
-            withRecursionBudget(ltToken) {
+            withinRecursionBudget(ltToken) {
                 if (isStruct) {
                     expressions = parseCsv { parseStructTypes(typeRequired = true) }
                 } else {
@@ -7974,7 +7978,7 @@ open class Parser(
         if (isTable) {
             if (match(TokenType.LT)) {
                 val ltToken = prevToken
-                value = withRecursionBudget(ltToken) {
+                value = withinRecursionBudget(ltToken) {
                     val schema = expression(
                         Schema(
                             args(
@@ -9039,7 +9043,7 @@ open class Parser(
                 if (field == null) raiseError("Expected type")
             } else if (op != null && currToken.exists) {
                 val opTokenObj = prevToken
-                field = withRecursionBudget(opTokenObj) {
+                field = withinRecursionBudget(opTokenObj) {
                     var rhs = parseColumnReference() ?: parseBitwise()
                     if (rhs is Column && match(TokenType.DOT, advance = false)) {
                         rhs = parseColumnOps(rhs)
@@ -9181,7 +9185,7 @@ open class Parser(
 
         addTokenComments(current)
         return if (currToken.tokenType in brackets) {
-            withRecursionBudget(currToken) { parseBracket(current) }
+            withinRecursionBudget(currToken) { parseBracket(current) }
         } else {
             current
         }
@@ -9200,7 +9204,7 @@ open class Parser(
         val iterator = parseColumn()
         val condition = if (matchTextSeq("IF")) {
             val ifToken = prevToken
-            withRecursionBudget(ifToken) { parseDisjunction() }
+            withinRecursionBudget(ifToken) { parseDisjunction() }
         } else null
         return expression(
             Comprehension(
@@ -9398,7 +9402,7 @@ open class Parser(
             !afterDot
         ) {
             advance()
-            return withRecursionBudget(token) { parseWindow(noParenParser(this)) }
+            return withinRecursionBudget(token) { parseWindow(noParenParser(this)) }
         }
 
         if (nextToken.tokenType != TokenType.L_PAREN) {
@@ -9662,7 +9666,7 @@ open class Parser(
                 retreat(startIndex)
             } else if (matchSet(operators)) {
                 val operatorToken = prevToken
-                return withRecursionBudget(operatorToken) {
+                return withinRecursionBudget(operatorToken) {
                     lambdas.getValue(operatorToken.tokenType)(this, expressions)
                 }
             } else {
@@ -9672,7 +9676,7 @@ open class Parser(
             val expressions = listOf(parameter())
             if (matchSet(operators)) {
                 val operatorToken = prevToken
-                return withRecursionBudget(operatorToken) {
+                return withinRecursionBudget(operatorToken) {
                     lambdas.getValue(operatorToken.tokenType)(this, expressions)
                 }
             }
@@ -10580,7 +10584,7 @@ open class Parser(
 
         // This covers Oracle's FIRST/LAST syntax: aggregate KEEP (...) OVER (...)
         if (matchSet(windowBeforeParenTokens, advance = false)) {
-            return withRecursionBudget(currToken) { parseWindow(window, alias = alias) }
+            return withinRecursionBudget(currToken) { parseWindow(window, alias = alias) }
         }
 
         return window
@@ -10755,13 +10759,13 @@ open class Parser(
     open fun parseParameter(): Expression {
         val paramToken = prevToken
         val syntaxStart = index - 1 // the @/$ introducer was consumed by the primary parser
-        val this_ = withRecursionBudget(paramToken) { parseIdentifier() ?: parsePrimaryOrVar() }
+        val this_ = withinRecursionBudget(paramToken) { parseIdentifier() ?: parsePrimaryOrVar() }
         return captureSyntax(syntaxStart) { expression(Parameter(args("this" to this_))) }
     }
 
     // sqlglot: Parser._parse_introducer
     fun parseIntroducer(token: Token): Expression {
-        val literal = withRecursionBudget(token) { parsePrimary() }
+        val literal = withinRecursionBudget(token) { parsePrimary() }
         if (literal != null) {
             return expression(
                 Introducer(args("this" to token.text, "expression" to literal)),
@@ -10825,7 +10829,7 @@ open class Parser(
     // sqlglot: Parser._parse_session_parameter
     fun parseSessionParameter(): Expression {
         val paramToken = prevToken
-        return withRecursionBudget(paramToken) {
+        return withinRecursionBudget(paramToken) {
             var kind: String? = null
             var this_ = parseIdVar() ?: parsePrimary()
 
@@ -10858,7 +10862,7 @@ open class Parser(
             return parseWrappedCsv({ parseExpression() })
         }
 
-        val expr = withRecursionBudget(keywordToken) {
+        val expr = withinRecursionBudget(keywordToken) {
             parseAlias(parseDisjunction(), explicit = true)
         }
         return if (expr != null) listOf(expr) else null

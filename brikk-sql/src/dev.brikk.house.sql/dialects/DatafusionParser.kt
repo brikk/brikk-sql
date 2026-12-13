@@ -94,8 +94,8 @@ open class DatafusionParser(
         val result = when {
             matchTextSeq("RESET") -> parseDatafusionReset()
             matchTextSeq("SHOW") -> parseDatafusionShow()
-            matchTextSeq("EXPLAIN") -> parseDatafusionExplain()
-            matchTextSeq("PREPARE") -> parseDatafusionPrepare()
+            matchTextSeq("EXPLAIN") -> withRecursionBudget(head) { parseDatafusionExplain() }
+            matchTextSeq("PREPARE") -> withRecursionBudget(head) { parseDatafusionPrepare() }
             matchTextSeq("EXECUTE") -> parseDatafusionExecute()
             else -> super.parseStatement()
         }
