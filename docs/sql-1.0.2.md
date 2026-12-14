@@ -129,6 +129,19 @@ Before release, each of the six IntelliJ plugins was tested against `1.0.2-SNAPS
 - DataFusion/Spice: 85 passed
 - Trino: 290 passed (25 skipped)
 
+## Stable plugin adoption
+
+All six IntelliJ plugins adopted released `1.0.2` from Maven Central on `main` (with all
+stable tests and `verifyDistribution` passing, SQL Transpiler isolation `2/2` passing, and
+no plugin publishing performed):
+
+- ClickHouse: `1a990cd`
+- Doris: `fe7f379`
+- DuckDB: `14f170a`
+- SQL Transpiler: `7a3bb55`
+- DataFusion/Spice: `f2c28b5`
+- Trino: `fdb8d33`
+
 ## Adopting 1.0.2
 
 - Set all `dev.brikk.house` pins to `1.0.2`; IntelliJ support shares the SQL version line.

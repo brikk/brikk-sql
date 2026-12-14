@@ -71,7 +71,8 @@ The queue consolidates overlapping reports. An unchecked item is a lead, not a c
 
 ## Compatibility and verification gate
 
-All six `../../sortdev/*-intellij-plugin` settings default to core and common support 1.0.1.
+All six `../../sortdev/*-intellij-plugin` settings defaulted to core and common support 1.0.1
+during pre-release qualification, and have since been updated to released `1.0.2` on `main`.
 
 - [x] **Core full suite**: **1935/1935 passed**.
 - [x] **IntelliJ 261 full unfiltered gate**: **892/892 passed**, including
@@ -97,4 +98,8 @@ All six `../../sortdev/*-intellij-plugin` settings default to core and common su
   Maven Central from `47c7f161` on `main` (SQL run `49186003470`, IntelliJ support retry
   `49191475492`); recorded in [docs/sql-1.0.2.md](../docs/sql-1.0.2.md) and development
   advanced to `1.0.3-SNAPSHOT`.
-- [ ] **Plugin stable `1.0.2` adoption**: in progress (workers running).
+- [x] **Plugin stable `1.0.2` adoption**: all six `../../sortdev/*-intellij-plugin` repos
+  adopted Maven Central `1.0.2` on `main` (ClickHouse `1a990cd`, Doris `fe7f379`, DuckDB
+  `14f170a`, SQL Transpiler `7a3bb55`, DataFusion/Spice `f2c28b5`, Trino `fdb8d33`) with all
+  stable test suites and `verifyDistribution` passing, plus SQL Transpiler isolation `2/2`
+  passing; no plugins were published.
