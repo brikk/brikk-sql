@@ -97,7 +97,7 @@ class DevelopmentVersionPolicyTest(unittest.TestCase):
             self.assertIn(f"`{version}`", guide)
 
     def test_sql_and_support_development_versions_align_after_the_one_zero_release(self):
-        expected = "1.0.2-SNAPSHOT"
+        expected = "1.0.3-SNAPSHOT"
         paths = [ROOT / "publish.module-template.yaml"] + [
             ROOT / artifact / "module.yaml"
             for artifact in ("brikk-sql-intellij-support", "brikk-sql-intellij-jdbc-support", "brikk-sql-intellij-test-support")
@@ -105,7 +105,7 @@ class DevelopmentVersionPolicyTest(unittest.TestCase):
         for path in paths:
             with self.subTest(path=path):
                 self.assertEqual(expected, development_version(path.read_text()))
-        self.assertIn("artifacts are published on Maven Central at `1.0.1`", (ROOT / "README.md").read_text())
+        self.assertIn("artifacts are published on Maven Central at `1.0.2`", (ROOT / "README.md").read_text())
 
 
 class ReleaseLauncherTest(unittest.TestCase):

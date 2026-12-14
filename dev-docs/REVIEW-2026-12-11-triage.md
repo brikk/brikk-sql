@@ -93,4 +93,8 @@ All six `../../sortdev/*-intellij-plugin` settings default to core and common su
   **417** (9 skipped), SQL Transpiler **173**, Doris **658** default + **59** Kotlin host,
   DataFusion/Spice **85**, Trino **290** (25 skipped). Temporary settings reverted (ClickHouse
   and Doris clean; only pre-existing `mise.toml` edits remain in the other four repos).
-- [ ] **Final shared `1.0.2` release & plugin adoption**: in progress.
+- [x] **Final shared `1.0.2` release**: all 15 SQL and IntelliJ support artifacts are live on
+  Maven Central from `47c7f161` on `main` (SQL run `49186003470`, IntelliJ support retry
+  `49191475492`); recorded in [docs/sql-1.0.2.md](../docs/sql-1.0.2.md) and development
+  advanced to `1.0.3-SNAPSHOT`.
+- [ ] **Plugin stable `1.0.2` adoption**: in progress (workers running).
