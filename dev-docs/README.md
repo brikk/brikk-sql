@@ -3,6 +3,7 @@
 - [Building, testing and publishing](CONTRIBUTING.md)
 - [Active work index](TODO.md)
 - [December 11 review triage](REVIEW-2026-12-11-triage.md)
+- [December 15 follow-up verification and action plan](REVIEW-2026-12-15-verification.md)
 - [SQLGlot 30.29 catch-up tracker](TODO-sqlglot-30.29.md), SG29-001 to SG29-020, all complete and released in 1.0.0
 - [DuckDB 2.0 tracker](TODO-duckdb-2.0.md), 78 stable IDs with states, proof paths and engine notes
 - [ClickHouse semantic tracker](TODO-clickhouse-semantic.md), 34 stable IDs plus CHSEM-030-A

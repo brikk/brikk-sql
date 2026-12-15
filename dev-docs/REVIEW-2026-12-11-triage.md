@@ -54,6 +54,8 @@ The queue consolidates overlapping reports. An unchecked item is a lead, not a c
 
 ## Follow-up queue
 
+All items below were verified against `main` (`90ede662`) and consolidated into verdicts, repro evidence, and prioritized work packages in [December 15 follow-up verification and action plan](REVIEW-2026-12-15-verification.md) (verification/planning only; fixes remain unimplemented).
+
 - [ ] RN-09/11: test concurrent schema reads, mutable type ownership and optimizer metadata
   round trips before changing cache or SQLGlot wire contracts.
 - [ ] RN-12/13: test schema/slot resolution, null-safe comparisons, cancellation, and
